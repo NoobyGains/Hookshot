@@ -50,6 +50,7 @@ typedef unsigned long DWORD;
 static DWORD game_module_path(char* buf, DWORD size) { return (DWORD)snprintf(buf, size, "%s", getenv("GAME_EXE")); }
 static const char* build_version() { return "v9.9.9 (source test)"; }
 static void logf(const char*, ...) {}
+static FILE* hos_fopen_write(const char* path, const char* mode) { return std::fopen(path, mode); }   // (host/hos_fopen_write.h: plain here)
 static int host_part(char* out, int cap) { return snprintf(out, cap, "\"heap_mb\":64.0,\"private_mb\":900.5"); }
 static MkwVkHost host_table;
 static const MkwVkHost* host = &host_table;

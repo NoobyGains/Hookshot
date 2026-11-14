@@ -17,7 +17,8 @@ the lessons carried over from MKW: [design.md](design.md).
 ## Use
 
 Requirements: Python 3 with `pip install -r requirements.txt` (`lz4`, `numpy`, `capstone`, `unicorn` 2.1,
-`zstandard`, and the button-prompt packages); a compiler: on Windows llvm-mingw
+`zstandard`, and the button-prompt packages; a pin changed there needs `python -I scripts/python_lock.py`, which
+writes the wheels' SHA-256s into `requirements-lock.txt` for the Python that releases ship); a compiler: on Windows llvm-mingw
 (`HOOKSHOT_MINGW`, or an `llvm-mingw` folder in the clone), else emsdk's clang at `C:\emsdk` (or `EMSDK`) with Visual
 Studio's C++ tools; on Linux clang and lld. For the Vulkan back end: distro Vulkan / SPIR-V / VMA headers under
 `/usr`, or `HOOKSHOT_VULKAN_HEADERS` / `HOOKSHOT_SPIRV_HEADERS` / `HOOKSHOT_VMA_HEADERS`, or a CPM package cache
@@ -241,7 +242,9 @@ See [the format and history rules](temporal-history.md#psychov35-with-dlssdlaa-a
 | `RX_VK_DEVICE=<n>` | The graphics card listed as `vk: device <n>` in the log, over the menu's GPU device |
 | `HOOKSHOT_NO_UPDATE_CHECK=1` | No look for a newer release at the start |
 | `HOS_TRACE=1` | Every Horizon call logged, as `--trace` does |
+| `HOS_TEST_ALLOC_REFUSE=<text>` | A test, off when unset: every host allocation through `hos_xmalloc` / `hos_xcalloc` / `hos_xrealloc` (`host/mkw_glue.c`) whose label contains the text is refused, as at Windows' commit limit, to see what a player sees there: 5 s of tries, the out-of-memory line and notice, then the game stops. `recording handle set` fails at the first recording, before the title; `recording copy` in play |
 | `RX_BACKEND=<name>` | Unset or `vulkan`: `hookshot_vk.dll`; any other value: the WebGPU renderer, when the exe was built with one |
+| `HOS_DEV_DLL_SWAP=1` | Before loading `hookshot_vk.dll` (`hookshot_vk.so` on Linux), moves a staged `hookshot_vk.dll.next` (`hookshot_vk.so.next`) over it and keeps the old one as `.prev` (`scripts/stage_renderer.py`). Off unless set |
 | `HOS_GPU_ALLOC_RETRY=0` | A model's material-block allocations from a full heap (the OptimizeChangeBank thread's two CPU buffers and two GPU-memory calls in f_804566e0) not tried in the heap's parents, as shipped (`host/oot_heap_retry.c`, issue 1697) |
 | `HOS_GPU_ALLOC_TEST_FAIL=<n>` or `<gpu>,<cpu>` | A test: the first n of those allocations of each kind (or that many of the GPU memory and of the CPU buffers) refused by the heap they name, as a full heap would, so the retry runs |
 | `HOS_MEMINFO_OLD=1` | The used memory the game is told (`QueryMemoryInfo`, svc `GetInfo` 7 and 22) is the program and the system's share alone, as before. By default it adds the heap and the pages the game mapped through `AllocateMemoryPages`, at most the console's total (`hos_used_memory`, `host/hos_mem.c`): told less, OoT kept mapping pages for its caches (7.9 GB in a long session). For A/B |
@@ -458,6 +461,7 @@ Pipeline-cache file ownership, temporary storage and failure behavior are descri
 | `RX_VK_GM_LOOP=0` or `1` | The storage buffer tables of a global memory access searched in a loop (1) or written out entry by entry (0). On by default on Intel, whose compiler did not finish the culling programs with the entries written out |
 | `RX_VK_DESC_POOL_DIV=<1..32>` | A recording's descriptor pool at an n-th of its size (8192 sets, up to 32768 descriptors a type; `make_pool` in `gpu/vk/vk_draw.cpp`), for the memory the driver keeps for it. A pool that runs out is followed by another, made and destroyed with the recording: the log's "recording streams" line counts those, which says how small is too small for a scene |
 | `RX_VK_IMPORT_CHUNK_MB=<MB>` | The size game memory is imported for the GPU by, and so a pool's VRAM mirror's least size (default 4 where the pools have VRAM mirrors, discrete cards; 16 without them, and before). Larger: fewer imports, more of each mirror outside the game's pools |
+| `RX_VK_IMPORT_FENCE=0` | Windows: no import fence. By default, while the driver imports game memory, the page after the range is `PAGE_EXECUTE_READWRITE` for that one call, so Windows' region walk for the import stops at the range instead of running over the rest of the game's heap (`gpu/vk/import_fence.h`); the first-touch handler (`commit_on_touch`, `host/mkw_glue.c`) tries a data fault on such a page again as on a read-write one. Linux: nothing to turn off |
 | `RX_VK_NO_PROGRAM_CACHE` (set) | Neither reads nor writes `hookshot_programs.bin` and the pipeline notes |
 | `RX_VK_HANDLE_TABLE=0` | A texture handle that a shader reads from a table of records in a loop (the clustered lights' shadow maps of the water and wet floors, each light's handle in its record) takes the first constant buffer word on its path again, one texture for every element, as before. By default each element gets its own texture, in an array the shader indexes by the element. A change translates the programs again (the program cache's stamp) |
 | `RX_VK_HANDLE_TABLE_COUNT=<n>` | The elements of such an array (64; 2 to 256). An element index past it reads the last one |
@@ -507,6 +511,7 @@ Pipeline-cache file ownership, temporary storage and failure behavior are descri
 | `RX_VK_FSR3_HDR=0` | With HDR on Native, AMD FSR 3.1 on the chain gets the colour clamped at the paper white, as before, for comparisons (by default it takes the game's HDR colour as linear light while the game presents PQ: the log says `vk: fsr3 on the chain: HDR colour, linear`). Its own inputs (`RX_VK_FSR3_CHAIN=0`) are LDR either way |
 | `RX_VK_FSR3_CHAIN=0` | AMD FSR 3.1 upscales with inputs of its own (`vk_fsr3_inputs.cpp`: the camera's motion alone) instead of as an engine of `vk_temporal.cpp`'s chain (the skinned draws' own motion, as DLSS and FSR 4 get it), for comparisons. The log says `vk: fsr3 on the chain: N frames drawn` on the chain, `vk: fsr3 ... with assembled depth and camera motion` without |
 | `RX_VK_ASYNC=1` | The replay on a thread of its own instead of the game's submitting thread |
+| `RX_VK_REPLAY_PIN=0` | A/B switch: a thread that replays a submission (the default, `RX_VK_ASYNC` off) stays on its own processors instead of moving to the core kept for the replay (`HOS_RESERVE_CORE`) while it replays, on Windows and Linux. The log says `vk: replays run on logical processors ...` when the move is on |
 | `RX_VK_RECORDER_OWN` (set), `RX_VK_RECORDER_IDLE=wait` | With `RX_VK_RECORDER=thread` (the recorder thread, `gpu/vk/vk_recorder.h`): a recording slot's own command pool and descriptor pool resets at its reuse made without waiting for the recorder; and the recorder's idle a 20 us spin, then a wait on its ring (`WaitOnAddress`, a futex on Linux) instead of the adaptive spin. Both off by default; each named in the recorder's start line |
 | `RX_VK_DESC_REUSE=0/1/never` | Over the Descriptor reuse row for a run, with its values: 0 its Off (a draw keeps the descriptors of the draw before it while no registration at all was made), 1 its On (through registrations of slots it does not sample, the default); `never`: every draw builds its own |
 | `RX_VK_DESCRIPTOR_SETS=1` | Use pooled descriptor sets for game programs, including those that fit the push-descriptor limit. Restart to change it; changing layouts can require fresh driver pipeline compilation. Off by default; for comparing CPU descriptor-binding costs on a driver. Renderer helper passes retain their push descriptors. Sets use the existing per-recording pools, recycled after their GPU work completes; this can require more pool storage than pushing descriptors. |
@@ -515,6 +520,7 @@ Pipeline-cache file ownership, temporary storage and failure behavior are descri
 | `RX_VK_FIFO=1`, `RX_VK_IMMEDIATE=1` | V-Sync On (FIFO) or Off (immediate) for one run, over the menu's V-Sync row |
 | `HOS_VCORES=0`, `HOS_CORES=<1..8>`, `HOS_RESERVE_CORE=0` | No virtual cores; the cores the game sees (6); no core kept for the replay (one is, with 8 or more logical processors) |
 | `HOS_NATIVE_ZSTD=1/2`, `HOS_NATIVE_ZSTD_FRAMES` (set) | The game's zstd decodes on the host's libzstd 1.5.7 (`host/hos_zstd.c`), both off by default: `HOS_NATIVE_ZSTD` the stream decode (ParallelDecompThread; 1 gives the virtual core up while it decodes, 2 keeps it), `HOS_NATIVE_ZSTD_FRAMES` the resource loaders' whole-buffer decode (the ARes_Loading threads). The log names each switch that is on, and each kind of decode that still runs lifted, once |
+| `HOS_VCORE_FIRST=<name part>,...` | The threads whose name holds one of the parts (a case-sensitive substring of the thread name; comma-separated, spaces around a part skipped) take a virtual core before any other thread: above every guest priority, for the virtual cores only, in guest order among themselves. A thread better by guest priority than a named one waits for the time slice (2 ms) before it asks for that one's core. A named thread's yields and time slices go by guest priority: it gives its core to a waiter as good by guest priority, and that waiter keeps it for its time slice. Keep the parts narrow: `Thread` would name `MainThread` and every unnamed `Thread_<entry>`. For OoT, `Presentation`: its Presentation Thread no longer waits behind the six BaseProcExecutors (off by default) |
 
 ### Building
 
@@ -663,6 +669,24 @@ python -I scripts/dev_packs.py rt   ../base-main ../rt-my-fix my-fix
 - **One job at a time per base:** `base`, `pack`, `rt` and `warm` hold `<base>/dev_packs.busy` while they run.
 
 For numbers, compare the runtime with one made by `rt` from no pack: same base, same caches, one difference.
+
+### Testing a renderer change without moving the base
+
+While the game runs on Windows, `hookshot_vk.dll` is locked, so a build cannot write over it. Build the renderer
+outside the game folder and stage it as `hookshot_vk.dll.next` (`hookshot_vk.so.next` on Linux); with
+`HOS_DEV_DLL_SWAP=1` in the game folder's `hookshot_env.txt`, the next start moves `.next` over `hookshot_vk.dll`
+(`hookshot_vk.so`) before `LoadLibraryA`, keeping the previous file as `hookshot_vk.dll.prev` (`.so.prev`).
+
+```
+RX_VK_ONLY=1 RX_RELEASE=1 OOT_WORK=<work-dir> python -I nx2/build.py --standalone   # (PowerShell: set the three first)
+python -I scripts/stage_renderer.py <work-dir>/sa/build/hookshot_vk.dll <game-folder>
+python -I scripts/hookshot_ctl.py quit
+```
+
+`stage_renderer.py` checks that the new renderer's `MKWVK_API_VERSION` matches the game executable's before it writes
+anything, and copies through a `.staging` file in the game folder so a start during the copy never sees half a file. On
+Linux it also checks that every symbol the `.so` needs without providing is exported by the game executable or one of its
+shared libraries (`nm -D`), catching a mismatch before `dlopen` would fall back to WebGPU.
 
 ## The pipeline state list
 

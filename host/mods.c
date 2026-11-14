@@ -18,6 +18,7 @@
    From Skybound's loader (NotRexed/SkyboundTotk a64-kit/hos/mods.c, MIT): its RomFS part. */
 #include "hos.h"
 #include "hos_paths.h"
+#include "hos_fopen_write.h"   /* (hookshot-mods.ini: not written through a link) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -450,7 +451,7 @@ int hos_mods_save(const int *order, const int *on, int n) {
     char path[MAX_PATH], part[MAX_PATH + 8];
     ini_file(path, sizeof path);
     snprintf(part, sizeof part, "%s.new", path);
-    FILE *f = buf ? fopen(part, "wb") : NULL;
+    FILE *f = buf ? hos_fopen_write(part, "wb") : NULL;   /* (not through a link at the part's name) */
     ok = f != NULL;
     if (f) {
         ok = fwrite(buf, 1, len, f) == len;

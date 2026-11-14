@@ -115,7 +115,11 @@ def check_wholeness():
         if p.hooks.gfx_clock is not None:
             check(all(v is not None for v in p.gfx[:5]) and p.gfx.controller_words and p.gfx.controller_rate_words,
                   "%s: names the graphics module's return address but not every offset read in it" % p.key)
-        if p.patch_modules or p.code_patch_module or p.hooks != game_profile.EMPTY_HOOKS:
+        if p.core_cache != game_profile.EMPTY_CORE_CACHE:
+            check(all(v is not None for v in p.core_cache),
+                  "%s: names the game's core cache but not every address and offset of it" % p.key)
+        if (p.patch_modules or p.code_patch_module or p.hooks != game_profile.EMPTY_HOOKS or
+                p.core_cache != game_profile.EMPTY_CORE_CACHE):
             check(p.build_id and p.main_base is not None,
                   "%s: patches or hooks a game without saying which build and where main is" % p.key)
         check(isinstance(p.account_users, int) and 1 <= p.account_users <= 8, "%s: account_users is not 1..8" % p.key)
@@ -123,6 +127,7 @@ def check_wholeness():
               "%s: npad_players is not 1..8 or auto" % p.key)
     none = game_profile.GAMES["none"]
     check(not none.patch_modules and none.code_patch_module is None and none.hooks == game_profile.EMPTY_HOOKS and
+          none.core_cache == game_profile.EMPTY_CORE_CACHE and
           none.gfx == game_profile.EMPTY_GFX and none.upscale == game_profile.EMPTY_UPSCALE and not none.build_id,
           "the empty profile claims a patch, an offset, a hook, a key or a build")
 
@@ -174,7 +179,7 @@ def check_no_literals():
     for lit in ("0xfc)", "0x2c8)", "0x231)", "0x232)", "0x270 +"):
         check("mod + " + lit not in vi, "host/nn_vi.c reads the graphics module at Ocarina's %s again" % lit)
     thread = code_only(read("host/hos_thread.c", "GAME_LR_GFX_CLOCK"))
-    for lit in ("0x8348c770", "0x80590520"):
+    for lit in ("0x8348c770", "0x80590520", "0x834a2e50", "0x84e9f668", "0x84e9f7ac"):
         check(lit not in thread, "host/hos_thread.c recognises Ocarina's %s again" % lit)
     nvn = code_only(read("host/nvn_native.c", "GAME_LR_PRESENT_EVENTS"))
     for lit in ("0x805904a0", "0x80590530"):

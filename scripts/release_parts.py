@@ -261,9 +261,10 @@ def state_list(tools):
     return 0
 
 
-def python_packages(list_path, requirements, tools):
+def python_packages(list_path, requirements, tools, lock=None):
     """The list's Python part with requirements' pins (name==version) installed into tools/python, if it lacks one: by this
-    Python's pip, for the part's version and win_amd64 (the part has no pip)"""
+    Python's pip, for the part's version and win_amd64 (the part has no pip). Each wheel is checked against
+    requirements-lock.txt's SHA-256s (pip --require-hashes), as the AppImage's Python is (scripts/python_lock.py)"""
     with open(requirements, encoding="utf-8") as f:
         pins = [p for p in (l.split("#")[0].strip() for l in f.read().splitlines()) if p]
     part = named_part(list_path, "python")
@@ -281,12 +282,29 @@ def python_packages(list_path, requirements, tools):
     if len(dll) != 1:
         sys.exit("%s: no pythonXY.dll to give the version" % os.path.basename(part))
     version = "3." + dll[0][7:-4]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import python_lock
+    locked = python_lock.read_lock(lock or python_lock.LOCK)
+    hashed = []
+    for p in missing:   # (a pin the lock does not hold at its version stops it before anything is unpacked or installed)
+        name, pinned_version = (x.strip() for x in p.split("=="))
+        got = locked.get(python_lock.norm(name))
+        if not got or got[1] != pinned_version or not got[2]:
+            sys.exit("%s is not in requirements-lock.txt at that version: run python -I scripts/python_lock.py" % p)
+        hashed.append("%s==%s %s" % (got[0], got[1], " ".join("--hash=sha256:" + h for h in got[2])))
     py = os.path.join(tools, "python")
     n = extract(part, "HookshotBuilder/tools/python/", py)
     print("%d files of %s (Python %s) into %s, with %s" % (n, os.path.basename(part), version, py, ", ".join(missing)))
-    subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--only-binary", ":all:", "--no-compile", "--no-cache-dir",
-                    "--disable-pip-version-check", "-q", "--platform", "win_amd64", "--python-version", version,
-                    "--implementation", "cp", "--target", os.path.join(py, "Lib", "site-packages")] + missing, check=True)
+    pinned = py + ".requirements.txt"
+    with open(pinned, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(hashed) + "\n")
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--only-binary", ":all:", "--no-compile", "--no-cache-dir",
+                        "--disable-pip-version-check", "-q", "--platform", "win_amd64", "--python-version", version,
+                        "--implementation", "cp", "--target", os.path.join(py, "Lib", "site-packages"),
+                        "--require-hashes", "-r", pinned], check=True)
+    finally:
+        os.remove(pinned)
     return 0
 
 

@@ -15,6 +15,13 @@
 #include <string>
 #include <vector>
 
+// (hookshot) The marker files are written without following a link at their name (host/hos_fopen_write.h, which needs
+// windows.h on Windows): the includer says how, so that the checks that build this header alone need neither. A build that
+// does not define it stops here, so a new includer cannot write a marker through a link without meaning to.
+#ifndef CRASH_MARKERS_OPEN_WRITE
+#error "crash_markers.h: define CRASH_MARKERS_OPEN_WRITE(path), a file opened for writing as hos_fopen_write(path, \"wb\") does, before including it"
+#endif
+
 namespace crash_markers {
 
 /// A count for no file at all
@@ -38,7 +45,7 @@ inline State& state() {
 /// The file holds `count` (none: there is no file)
 inline void put(const std::string& path, int count) {
     if (count == none) std::remove(path.c_str());
-    else if (FILE* f = std::fopen(path.c_str(), "wb")) std::fprintf(f, "%d\n", count), std::fclose(f);
+    else if (FILE* f = CRASH_MARKERS_OPEN_WRITE(path.c_str())) std::fprintf(f, "%d\n", count), std::fclose(f);
 }
 inline void forget(State& s, const std::string& path) {
     for (std::size_t i = 0; i < s.open.size(); i++)

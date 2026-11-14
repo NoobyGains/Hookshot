@@ -47,6 +47,7 @@ HID = r"""
 #include <stdint.h>
 #include "vk_api.h"
 #include "../../host/hold_toggle.h"   /* (the table's toggle latch: hold-to-toggle, as tests/test_bound_keys.py) */
+#include "HOS_FOPEN_HEADER"   // (the game's start-up reads: host/hos_fopen_read.h)
 typedef long LONG;
 typedef unsigned long DWORD;
 typedef int SRWLOCK;
@@ -185,7 +186,7 @@ class PadLayoutTests(unittest.TestCase):
         hid, fixture, _ = sources(ROOT)
         with tempfile.TemporaryDirectory(prefix="hookshot-pad-layout-") as tmp:
             tmp = Path(tmp)
-            (tmp / "hid.c").write_text(hid, encoding="utf-8")
+            (tmp / "hid.c").write_text(hid.replace("HOS_FOPEN_HEADER", (ROOT / "host" / "hos_fopen_read.h").as_posix()), encoding="utf-8")
             (tmp / "menu.cpp").write_text(fixture, encoding="utf-8")
             binary = tmp / ("t.exe" if sys.platform == "win32" else "t")
             build = subprocess.run([cc, "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-I", str(ROOT / "gpu" / "vk"),

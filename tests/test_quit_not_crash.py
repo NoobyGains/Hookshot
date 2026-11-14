@@ -36,9 +36,13 @@ FIXTURE = r'''// tests/test_quit_not_crash.py: a start's steps that count the st
 #include <vector>
 #include "warm_bounded.h"
 #if __has_include("crash_markers.h")
+#define CRASH_MARKERS_OPEN_WRITE(path) std::fopen(path, "wb")   // (the markers: plain here, as host/hos_fopen_write.h needs windows.h)
 #include "crash_markers.h"   // (a checkout from before it builds too: its quits are then counted as crashes)
 #endif
 
+// (host/hos_fopen_read.h's regular-file read: plain fopen here, as its sibling's windows.h would clash with this fixture's own
+// stand-ins)
+static inline FILE* hos_fopen_read_binary(const char* path) { return fopen(path, "rb"); }
 namespace mkwvk {
 std::string dir, fate;
 std::atomic<bool> halt{false}, prep_running{false}, working{false};

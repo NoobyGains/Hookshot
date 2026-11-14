@@ -5,7 +5,7 @@ menu_env_on, env_override with its name written out, or a table's string literal
 still read; each line is well formed, in order, and names a file that reads it as its area. build.py counts the list
 among the host's headers. hookshot_env.txt's allow-list (host/hos_main.c env_line_allowed) is cut out, compiled with the
 list and run: every LOCAL switch is refused, the names it refused before the list are LOCAL, a name ending in _FILE or
-_DIR is refused though not listed, and the rest behaves as before (RX_VK_DLSS_DIR, paths in values, the system's names).
+_DIR is refused though not listed, and the rest behaves as before (paths in values; RX_VK_DLSS_DIR is a _DIR), the system's names).
 scripts/switch_list.py --update is run on a copy: a missing switch gets its line, one read nowhere goes, an area that
 no longer reads its switch moves, the file's head stays as it was. No game or GPU is needed.
 
@@ -37,7 +37,7 @@ CASES = [   # (name, value, taken from hookshot_env.txt)
     ("RX_VK_NOOPT", "1", 1), ("RX_VK_PACE", "1", 1), ("HOS_WINDOW_SIZE", "1280x720", 1),
     ("HOS_AUDIO_DUMP", "image.bin", 0), ("HOS_INPUT_SCRIPT", "0:A", 0), ("RX_VK_FRAME_LOG", "f.csv", 0),
     ("HOS_SAMPLE_FILE", "hookshot_vk.dll", 0), ("RX_NOT_LISTED_YET_DIR", "x", 0), ("RX_NOT_LISTED_YET_FILE", "x", 0),
-    ("RX_VK_DLSS_DIR", "C:\\dlss", 1), ("RX_VK_DLSS_DIR", "\\\\server\\x", 0),
+    ("RX_VK_DLSS_DIR", "C:\\dlss", 0), ("RX_VK_DLSS_DIR", "\\\\server\\x", 0),
     ("RX_VK_SOMETHING", "a/b", 0), ("RX_VK_SOMETHING", "C:x", 0), ("RX_VK_SOMETHING", "..", 0),
     ("PATH", "x", 0), ("HOS_ENV_FILE", "x", 0), ("SDL_VULKAN_LIBRARY", "x", 0), ("rx_vk_lower", "1", 0)]
 

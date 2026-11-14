@@ -75,13 +75,26 @@ EMPTY_UPSCALE = Upscale(taau=(), gameplay=(), network_keep=())
 Hooks = collections.namedtuple("Hooks", "gfx_clock present_poll present_events")
 EMPTY_HOOKS = Hooks(gfx_clock=None, present_poll=None, present_events=())
 
+# The game's own cache of the core a thread runs on, which the virtual cores (host/hos_thread.c) keep true when a thread
+# asks for mask 0 (no affinity) and is given whichever core is free. Each is a guest address of one build of main:
+#   wrapper_entry:    the function every game thread starts in (the wrapper that sets the thread's mask from its argument)
+#   wrapper_tt:       offset in that argument of the thread's own TLS block, to tell a game thread from another
+#   wrapper_mask:     offset in that argument of the mask the thread was given
+#   tls_key:          the TlsSlot object the game allocates for its core cache (nn::os::AllocateTlsSlot's first argument)
+#   owner_ptr:        a pointer to the object that holds the slot's number, and owner_field its offset in it: while it
+#                     does not hold the slot allocated at tls_key the cache is not what it is taken for and is left alone
+# Without it the runtime treats a mask of 0 as the whole set of cores and the game's cache goes unchecked.
+CoreCache = collections.namedtuple("CoreCache", "wrapper_entry wrapper_tt wrapper_mask tls_key owner_ptr owner_field")
+EMPTY_CORE_CACHE = CoreCache(wrapper_entry=None, wrapper_tt=None, wrapper_mask=None, tls_key=None, owner_ptr=None,
+                             owner_field=None)
+
 
 class Profile(object):
     """One game. Everything optional is None or empty when the profile does not know it yet."""
 
     def __init__(self, key, game, program_id=None, version=None, build_id=None, main_base=None,
                  patch_modules=(), code_patch_module=None, gfx=EMPTY_GFX, upscale=EMPTY_UPSCALE, hooks=EMPTY_HOOKS,
-                 npad_players=1, account_users=1, video_catchup=True, released=True, notes=""):
+                 core_cache=EMPTY_CORE_CACHE, npad_players=1, account_users=1, video_catchup=True, released=True, notes=""):
         self.key = key                                # HOOKSHOT_GAME=<this>
         self.game = game                              # the game's name, for logs
         self.program_id = program_id                  # as nx2/dump.py reports it
@@ -93,6 +106,7 @@ class Profile(object):
         self.gfx = gfx
         self.upscale = upscale
         self.hooks = hooks
+        self.core_cache = core_cache
         # 1..8, or "auto": one per attached controller. The default player count for the forks' multi-player input
         # (Dragoon's HOS_NPAD_PLAYERS); nothing in this engine reads it yet, Ocarina's one pad being the only input here
         self.npad_players = npad_players
@@ -138,6 +152,14 @@ OOT = Profile(
         gfx_clock=0x8348c770,       # main+0x346c770: after the bl of the graphics module's frame-end GetSystemTick
         present_poll=0x80590520,    # the SleepThread in 0x80590500's `while (nvnEventGetValue(e) != 1)` loop
         present_events=(0x805904a0, 0x80590530),
+    ),
+    core_cache=CoreCache(
+        wrapper_entry=0x834a2e50,   # the thread wrapper, which stores the mask it was given at +0xb0 of its argument
+        wrapper_tt=0xb8,            # (+0xb8: the thread's own TLS block)
+        wrapper_mask=0xb0,
+        tls_key=0x84e9f7ac,         # f_834aa7e0 allocates this TlsSlot: the core cache's
+        owner_ptr=0x84e9f668,       # a pointer to the object whose +0x48 holds the slot the cache really uses
+        owner_field=0x48,
     ),
     npad_players=1,                 # Ocarina reads Npad No.1 alone, with every device merged into it
     account_users=1,                # one user, "Player": the one there always was
@@ -307,6 +329,16 @@ def emit_header(profile=None):
     w("#define GAME_HAVE_LR_PRESENT_POLL %d" % (1 if p.hooks.present_poll is not None else 0))
     w("#define GAME_LR_PRESENT_EVENTS %s" % _init("0x%xull", p.hooks.present_events))
     w("#define GAME_LR_PRESENT_EVENT_COUNT %d" % len(p.hooks.present_events))
+    w("")
+    w("/* the game's cache of the core a thread runs on, which the virtual cores keep true for a thread of mask 0 (host/hos_thread.c);")
+    w("   one build of main's guest addresses and offsets, so nothing without GAME_HAVE_BUILD_ID */")
+    cc = p.core_cache
+    have = cc != EMPTY_CORE_CACHE
+    for name, value in (("WRAPPER_ENTRY", cc.wrapper_entry), ("WRAPPER_TT", cc.wrapper_tt),
+                        ("WRAPPER_MASK", cc.wrapper_mask), ("TLS_KEY", cc.tls_key), ("OWNER_PTR", cc.owner_ptr),
+                        ("OWNER_FIELD", cc.owner_field)):
+        w("#define GAME_CORE_CACHE_%s 0x%xull" % (name, value or 0))
+    w("#define GAME_HAVE_CORE_CACHE %d" % (1 if have else 0))
     w("")
     w("/* shader program keys this game's renderer treats specially; empty: none of them */")
     w('#define GAME_UPSCALE_TAAU_KEYS "%s"' % _keys(p.upscale.taau))

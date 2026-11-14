@@ -8,6 +8,9 @@
 #include "game_profile.h"   /* (the return addresses below are the game profile's) */
 #include "hos_crash_record.h"
 #include "hos_report_prefixes.h"
+#ifndef GAME_HAVE_CORE_CACHE   /* (a game's own game_profile.h from before the field: it has none) */
+#define GAME_HAVE_CORE_CACHE 0
+#endif
 #ifndef HOOKSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/hookshot_env.h"
 #endif
@@ -43,8 +46,10 @@ struct HosThread {
     /* virtual cores (HOS_VCORES): the core held + 1 (0: none), the last one, a better waiter's request, queued, and
        whether it has run without one since an escape (vc_acquire; until its next block, hos_vcore_away, or the next
        hos_vcore_back) */
-    int vc_held, vc_last, vc_queued, vc_escaped;
+    int vc_held, vc_last, vc_queued, vc_escaped, vc_remask;
     volatile int vc_kick;
+    int vc_first;   /* (HOS_VCORE_FIRST: named there, ahead of every guest priority for a virtual core) */
+    int vc_turned;  /* (a first thread that gave its core up by turn: by guest priority until it takes one; vc_lock) */
     int64_t vc_since;
     CONDITION_VARIABLE vc_cv;
     /* (hookshot) fibers: the context running now (NULL: ctx, the thread's own), the thread's host fiber once it
@@ -100,12 +105,38 @@ static void pin_by_core(HosThread *t) {
     (void)t;
 #endif
 }
+#if !defined(__EMSCRIPTEN__)
+static void vc_note_mask_change(HosThread *t);
+static int vc_mask_changed(uint64_t old_mask, uint64_t new_mask);
+#endif
 void hos_thread_affinity(HosThread *t, int ideal, uint64_t mask) {
     if (ideal >= 0) t->ideal_core = ideal;
-    if (mask) t->core_mask = mask;
+    const uint64_t old_mask = t->core_mask;
+    t->core_mask = mask;   /* (0 is a real mask: no affinity, and the game still caches the core) */
     pin_by_core(t);
+#if !defined(__EMSCRIPTEN__)
+    if (vc_mask_changed(old_mask, mask)) vc_note_mask_change(t);
+#else
+    (void)old_mask;
+#endif
 }
 uint64_t hos_thread_mask(HosThread *t) { return t->core_mask; }
+/* (the game profile's core cache: a thread started in the game's wrapper, whose argument holds its own TLS block and the mask
+   it was given. Without the profile, or on another build, no thread is one) */
+static int hos_thread_wrapper_mask(HosThread *t, uint32_t *out) {
+#if GAME_HAVE_CORE_CACHE
+    if (!t || t->entry != GAME_CORE_CACHE_WRAPPER_ENTRY || !t->arg || !hos_game_profile_live()) return 0;
+    uint64_t *tt = (uint64_t *)hos_guest_range(t->arg + GAME_CORE_CACHE_WRAPPER_TT, 8);
+    if (!tt || *tt != t->guest_tt) return 0;
+    uint32_t *m = (uint32_t *)hos_guest_range(t->arg + GAME_CORE_CACHE_WRAPPER_MASK, 4);
+    if (!m) return 0;
+    *out = *m;
+    return 1;
+#else
+    (void)t, (void)out;
+    return 0;
+#endif
+}
 void hos_thread_boost(int level) {
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
     static int off = -1;
@@ -508,6 +539,7 @@ HosThread *hos_thread_of(uint64_t guest_tt) {
     return r;
 }
 
+static int vc_first_named(const char *name);   /* (HOS_VCORE_FIRST, below) */
 Ctx *hos_boot_main_thread(uint64_t stack_size) {
     HosThread *t = (HosThread *)calloc(1, sizeof *t);
     t->guest_tt = hos_sys_alloc(0x400, 0x10);      /* a ThreadType for the main thread; the SDK never made one */
@@ -518,6 +550,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     t->ideal_core = 0;
     t->started = 1;
     snprintf(t->name, sizeof t->name, "MainThread");
+    t->vc_first = vc_first_named(t->name);
     __atomic_store_n(&t->serial, 1, __ATOMIC_RELAXED);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);   /* a real handle, for the profiler */
@@ -581,6 +614,7 @@ HosThread *hos_thread_create(uint64_t guest_tt, uint64_t entry, uint64_t arg, ui
     t->ideal_core = core;
     t->id = InterlockedIncrement64(&next_id);
     snprintf(t->name, sizeof t->name, "Thread_%llx", (unsigned long long)entry);
+    t->vc_first = vc_first_named(t->name);
     setup_guest(t);   /* FPCR starts at 0, as the kernel does it; TOTK sets FZ itself (nnMain+0x474, thread entries) */
     track(t);
     return t;
@@ -672,9 +706,37 @@ int64_t hos_spin_ns(void) {
     return hos_thread_serial(hos_self()) ? b >> 32 : b & 0xFFFFFFFF;
 }
 
+/* HOS_VCORE_FIRST=<name part>,... (experiment, off by default): the threads whose name holds one of the parts (a
+   case-sensitive substring; spaces around a part are skipped) get a virtual core before any other, as if their priority
+   were above every guest priority (their guest priority - 64; Horizon's are 0-63, so first threads keep their guest
+   order among themselves): a waiter asks a worse holder for its core at once, and a waiter that isn't a first thread
+   never asks a first thread for its core at once, even one better by guest priority (it waits for the time slice). A
+   first thread's turns still go by guest priority (vc_turn): it gives its core to a waiter as good by guest priority at
+   a yield and, after the time slice, when that waiter asks; until it takes a core again it then ranks by its guest
+   priority (vc_turned), so the waiter keeps the core for a time slice instead of being asked for it back at once. The
+   guest's own priority (GetThreadPriority) and the host thread's priority stay as they are. OoT's Presentation Thread
+   (the renderer's replay runs on it with no core held) wakes when the main thread hands it the frame, and needs a core
+   for the guest code before its submit just as the six BaseProcExecutors, woken by the same hand-off, take all six: at
+   Lon Lon Ranch it waited 1.01 ms a frame for one on the frame's critical path (HOS_CHAIN, Hookshot). */
+static int vc_first_named(const char *name) {   /* (at each naming, a few a run: the variable read each time) */
+    const char *parts = getenv("HOS_VCORE_FIRST");
+    for (const char *p = parts ? parts : ""; *p;) {
+        const char *end = strchr(p, ',');
+        const char *stop = end ? end : p + strlen(p), *a = p, *b = stop;
+        while (a < b && (*a == ' ' || *a == '\t')) a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+        const size_t n = (size_t)(b - a);
+        char part[64];
+        snprintf(part, sizeof part, "%.*s", (int)(n < sizeof part ? n : sizeof part - 1), a);
+        if (part[0] && strstr(name, part)) return 1;
+        p = end ? end + 1 : stop;
+    }
+    return 0;
+}
 void hos_thread_set_name(HosThread *t, const char *name) {
     snprintf(t->name, sizeof t->name, "%s", name);
     __atomic_store_n(&t->serial, serial_name(t->name), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
+    __atomic_store_n(&t->vc_first, vc_first_named(t->name), __ATOMIC_RELAXED);   /* (as serial: another thread may name it) */
     if (t->handle) {
         wchar_t w[48];
         MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);
@@ -1428,12 +1490,31 @@ HLE(_ZN2nn2os11SleepThreadENS_8TimeSpanE) {
 
 /* ---- TLS slots --------------------------------------------------------------------------------------------- */
 static volatile LONG slot_used[HOS_TLS_SLOTS];
+/* the guest's core-cache key (the game profile's tls_key): its slot is where the trampoline writes core+1 */
+static volatile int core_tls_slot = -1;
+static int core_tls_alias_now(void) {
+    if (core_tls_slot < 0) return 1;
+#if GAME_HAVE_CORE_CACHE
+    void *dp = hos_guest_range(GAME_CORE_CACHE_OWNER_PTR, 8);
+    if (!dp) return 0;
+    const uint64_t d = *(const uint64_t *)dp;
+    if (!d) return 0;
+    void *p = hos_guest_range(d + GAME_CORE_CACHE_OWNER_FIELD, 4);
+    if (!p) return 0;
+    return (int)*(const uint32_t *)p == core_tls_slot;
+#else
+    return 1;
+#endif
+}
 
 /* nn::os::AllocateTlsSlot(TlsSlot*, void (*)(unsigned long)) -> Result */
 HLE(_ZN2nn2os15AllocateTlsSlotEPNS0_7TlsSlotEPFvmE) {
     for (int i = 0; i < HOS_TLS_SLOTS; i++) {
         if (!InterlockedCompareExchange(&slot_used[i], 1, 0)) {
             G32(ARG(0)) = (uint32_t)i;
+#if GAME_HAVE_CORE_CACHE
+            if (ARG(0) == GAME_CORE_CACHE_TLS_KEY && hos_game_profile_live()) core_tls_slot = i;
+#endif
             RET(0);
             return;
         }
@@ -1662,19 +1743,60 @@ int hos_vcores_on(void) {
     return on;
 }
 static int vc_cores(void) { return hos_cores() > 8 ? 8 : hos_cores(); }
+/* (a raw mask change outside the cores the host has is not a remask: 0x40 -> 0x80 on a 6-core host) */
+static int vc_mask_changed(uint64_t old_mask, uint64_t new_mask) {
+    const uint64_t all = (1u << vc_cores()) - 1;
+    return (old_mask & all) != (new_mask & all);
+}
+/* the core a mask-0 thread should take: the guest's cached core (seam threads), then its last one, then ideal/lowest */
+static int vc_pref_core(HosThread *t) {
+    int c = -1;
+    const int slot = core_tls_slot;
+    uint32_t wm = 0;
+    const int seam = hos_thread_wrapper_mask(t, &wm);
+    if (seam && slot >= 0 && slot < HOS_TLS_SLOTS && !core_tls_alias_now()) {
+        const uint64_t cached = t->tls_slots[slot];
+        if (cached > 0 && cached <= (uint64_t)vc_cores()) c = (int)cached - 1;
+    }
+    if (c < 0 && t->vc_last > 0) c = t->vc_last - 1;
+    if (c < 0) c = hos_thread_core(t);
+    if (c < 0 || c >= vc_cores()) c = 0;
+    return c;
+}
 static unsigned vc_allowed(HosThread *t) {
     const unsigned all = (1u << vc_cores()) - 1;
-    unsigned m = (unsigned)(t->core_mask & all);
-    if (!m) m = 1u << hos_thread_core(t);
-    return m;
+    const unsigned m = (unsigned)(t->core_mask & all);
+    return m ? m : all;   /* (mask 0 is no affinity; vc_free_for prefers the cached/last core) */
 }
 /* a runs before b */
+/* the priority the virtual cores go by: a first thread's (HOS_VCORE_FIRST) is above every guest priority, in guest
+   order among first threads, except after it gave its core up by turn, until it takes one again (vc_turned); holding
+   vc_lock */
+static int vc_prio(const HosThread *t) {
+    return __atomic_load_n(&t->vc_first, __ATOMIC_RELAXED) && !t->vc_turned ? t->priority - 64 : t->priority;
+}
+/* w may take t's core in a turn (a yield of t's, or after the time slice): as good in that order, or, t being a first
+   thread, as good by guest priority: a first thread comes first, but its yields and slices go by guest priority (a
+   first thread waiting by yielding for a job thread pinned to its own core kept that core until the 2 s escape) */
+static int vc_turn(const HosThread *w, const HosThread *t) {
+    return vc_prio(w) <= vc_prio(t) || (__atomic_load_n(&t->vc_first, __ATOMIC_RELAXED) && w->priority <= t->priority);
+}
 static int vc_better(HosThread *a, HosThread *b) {
-    return a->priority != b->priority ? a->priority < b->priority : a->vc_since < b->vc_since;
+    return vc_prio(a) != vc_prio(b) ? vc_prio(a) < vc_prio(b) : a->vc_since < b->vc_since;
 }
 /* a free core t may run on (its last one, its ideal one, then the lowest), or -1; holding vc_lock */
 static int vc_free_for(HosThread *t) {
     const unsigned m = vc_allowed(t);
+    if (t->core_mask == 0) {
+        const int pref = vc_pref_core(t);
+        if (pref >= 0 && !vc_owner[pref]) return pref;
+        for (int c = 0; c < vc_cores(); c++)
+            if (!vc_owner[c]) {
+                t->vc_remask = 1;
+                return c;
+            }
+        return -1;
+    }
     if (t->vc_last > 0 && (m >> (t->vc_last - 1) & 1) && !vc_owner[t->vc_last - 1]) return t->vc_last - 1;
     const int ideal = hos_thread_core(t);
     if ((m >> ideal & 1) && !vc_owner[ideal]) return ideal;
@@ -1682,11 +1804,42 @@ static int vc_free_for(HosThread *t) {
         if ((m >> c & 1) && !vc_owner[c]) return c;
     return -1;
 }
+/* the guest's TLS core cell follows the core the thread actually holds; a multi-bit mask has none */
+static void vc_sync_tls(HosThread *t, int c) {
+    const uint32_t mask = (uint32_t)(t->core_mask & ((1u << vc_cores()) - 1));
+    uint32_t wm = 0;
+    if (hos_thread_wrapper_mask(t, &wm) && core_tls_slot >= 0 && core_tls_slot < HOS_TLS_SLOTS &&
+        !core_tls_alias_now()) {
+        if (mask == 0 || (mask & (mask - 1)) == 0)
+            t->tls_slots[core_tls_slot] = (uint64_t)c + 1;
+        else
+            t->tls_slots[core_tls_slot] = 0;
+    }
+}
+
+/* A post-start mask change can leave the holder on a core the new mask excludes. Ask it to yield at its next
+   checkpoint; the reacquisition uses the new mask. A change that keeps the same core syncs the cell now. */
+static void vc_note_mask_change(HosThread *t) {
+    if (!hos_vcores_on() || !t) return;
+    AcquireSRWLockExclusive(&vc_lock);
+    t->vc_remask = 1;
+    const uint32_t mask = (uint32_t)(t->core_mask & ((1u << vc_cores()) - 1));
+    if (t->vc_held) {
+        const int c = t->vc_held - 1;
+        const int move = mask == 0 ? (c != vc_pref_core(t)) : !((mask >> c) & 1);
+        if (move) t->vc_kick = 2;
+        else vc_sync_tls(t, c);
+    }
+    ReleaseSRWLockExclusive(&vc_lock);
+}
 static void vc_take(HosThread *t, int c) {
     vc_owner[c] = t;
     t->vc_held = c + 1;
     t->vc_last = c + 1;
     t->vc_kick = 0;
+    t->vc_remask = 0;
+    t->vc_turned = 0;   /* (a first thread that gave its core up by turn comes first again) */
+    vc_sync_tls(t, c);
 }
 static void vc_dequeue(HosThread *t) {
     for (int i = 0; i < vc_nq; i++)
@@ -1704,6 +1857,7 @@ static void vc_grant(int c) {
     for (int i = 0; i < vc_nq; i++)
         if ((vc_allowed(vc_queue[i]) >> c & 1) && (!best || vc_better(vc_queue[i], best))) best = vc_queue[i];
     if (!best) return;
+    if (best->core_mask == 0 && c != vc_pref_core(best)) best->vc_remask = 1;
     vc_dequeue(best);
     vc_take(best, c);
     HOS_CHAIN(HOS_CHAIN_SIGNAL, vc_chain_key(best));
@@ -1753,13 +1907,13 @@ static void vc_acquire(HosThread *t) {
         HosThread *worst = NULL;
         for (int k = 0; k < vc_cores(); k++) {
             HosThread *h = vc_owner[k];
-            if ((m >> k & 1) && h && h->priority > t->priority && (!worst || h->priority > worst->priority)) worst = h;
+            if ((m >> k & 1) && h && vc_prio(h) > vc_prio(t) && (!worst || vc_prio(h) > vc_prio(worst))) worst = h;
         }
         if (!worst && hos_now_ns() - t0 > slice)
             for (int k = 0; k < vc_cores() && !worst; k++)
-                if ((m >> k & 1) && vc_owner[k] && vc_owner[k]->priority == t->priority) worst = vc_owner[k];
+                if ((m >> k & 1) && vc_owner[k] && vc_turn(t, vc_owner[k])) worst = vc_owner[k];
         if (worst && !worst->vc_kick) {
-            worst->vc_kick = worst->priority > t->priority ? 1 : 2;
+            worst->vc_kick = vc_prio(worst) > vc_prio(t) ? 1 : 2;
             Ctx *rc = worst->run_ctx;   /* (a fiber's context while it runs one) */
             __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELAXED);
             vc_st.kicks++;
@@ -1784,9 +1938,9 @@ static void vc_acquire(HosThread *t) {
                 for (int k = 0; k < vc_cores() && len < 200; k++)
                     if (m >> k & 1)
                         len += snprintf(who + len, sizeof who - len, " core %d: %s (%d)%s;", k,
-                                        vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_owner[k]->priority : 0,
+                                        vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_prio(vc_owner[k]) : 0,
                                         vc_owner[k] && vc_owner[k]->vc_kick ? " asked" : "");
-                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, t->priority, waited / 1e6, who);
+                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, vc_prio(t), waited / 1e6, who);
             }
             break;
         }
@@ -1808,16 +1962,26 @@ static void vc_release(HosThread *t) {
     vc_grant(c);
     ReleaseSRWLockExclusive(&vc_lock);
 }
-/* gives the core to a waiter allowed on it that is better than t (strict) or as good (a yield) */
+/* gives the core to a waiter allowed on it that is better than t (strict) or as good (a yield, or a time slice's ask) */
 static void vc_yield(HosThread *t, int strict) {
     if (!t->vc_held) return;
     AcquireSRWLockExclusive(&vc_lock);
     const int c = t->vc_held - 1;
-    int any = 0;
-    for (int i = 0; i < vc_nq && !any; i++) {
+    /* a mask change that excludes the held core must move even when nobody waits */
+    const int moved = t->core_mask == 0 ? (c != vc_pref_core(t)) : !((t->core_mask >> c) & 1);
+    const int first = __atomic_load_n(&t->vc_first, __ATOMIC_RELAXED);
+    int better = 0, turn = 0;
+    for (int i = 0; i < vc_nq && !better && !(turn && !first); i++) {   /* (not first: the first waiter that may take it) */
         HosThread *w = vc_queue[i];
-        any = (vc_allowed(w) >> c & 1) && (strict ? w->priority < t->priority : w->priority <= t->priority);
+        if (!(vc_allowed(w) >> c & 1)) continue;
+        better = vc_prio(w) < vc_prio(t);
+        turn |= strict ? better : vc_turn(w, t);
     }
+    const int any = moved || turn;
+    /* a first thread that gives its core up by turn (to a waiter no better by vc_prio) asks for one by guest priority
+       until it takes one: otherwise its vc_acquire would ask the waiter for the core back at once (vc_kick 1), and the
+       waiter would run one checkpoint's work per turn instead of its time slice */
+    if (turn && !better && first) t->vc_turned = 1;
     t->vc_kick = 0;
     if (any) vc_st.yields++;
     ReleaseSRWLockExclusive(&vc_lock);

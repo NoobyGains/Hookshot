@@ -12,6 +12,7 @@
 
 #include "../gpu/vk/vk_api.h"
 #include "../gpu/vk/dlss_math.h"
+#include "../gpu/vk/compat/hookshot_env.h"
 #include "control.h"
 
 /* the WebGPU renderer (gpu/render, renamed) */
@@ -402,6 +403,39 @@ static void flush_early(void) {
     ReleaseSRWLockExclusive(&early_lock);
 }
 
+/* (hookshot) HOS_DEV_DLL_SWAP=1: before loading hookshot_vk.dll (hookshot_vk.so on Linux, through the POSIX
+   LoadLibraryA/MoveFileExA shim), if <dll>.next (or <so>.next on Linux) is beside it (staged by
+   scripts/stage_renderer.py while the last run held the renderer open), move the current renderer to .prev and .next
+   into place. Off unless set: a player start never looks for .next. */
+static void dev_dll_swap(const char *path) {
+    if (!env_on("HOS_DEV_DLL_SWAP")) return;
+    char actual[MAX_PATH], next[MAX_PATH], prev[MAX_PATH];
+    const size_t n = strlen(path);
+    if (n + 6 >= sizeof next) return;
+    memcpy(actual, path, n + 1);
+#ifndef _WIN32   /* (win32_posix.c LoadLibraryA turns a trailing .dll into .so; MoveFileExA does not) */
+    if (n > 4 && !strcmp(actual + n - 4, ".dll") && GetFileAttributesA(actual) == INVALID_FILE_ATTRIBUTES)
+        memcpy(actual + n - 4, ".so", 4);
+#endif
+    const size_t m = strlen(actual);
+    memcpy(next, actual, m), memcpy(next + m, ".next", 6);
+    if (GetFileAttributesA(next) == INVALID_FILE_ATTRIBUTES) return;
+    memcpy(prev, actual, m), memcpy(prev + m, ".prev", 6);
+    if (GetFileAttributesA(actual) != INVALID_FILE_ATTRIBUTES &&
+        !MoveFileExA(actual, prev, MOVEFILE_REPLACE_EXISTING)) {
+        hos_log("rx: HOS_DEV_DLL_SWAP: could not move %s to %s (%lu); keeping current", actual, prev,
+                (unsigned long)GetLastError());
+        return;
+    }
+    if (!MoveFileExA(next, actual, MOVEFILE_REPLACE_EXISTING)) {
+        hos_log("rx: HOS_DEV_DLL_SWAP: could not move %s to %s (%lu); restoring %s", next, actual,
+                (unsigned long)GetLastError(), prev);
+        MoveFileExA(prev, actual, MOVEFILE_REPLACE_EXISTING);
+        return;
+    }
+    hos_log("rx: HOS_DEV_DLL_SWAP: took %s (previous kept as %s)", next, prev);
+}
+
 /* dll: hookshot_vk.dll (hookshot_vk.so on Linux), the Vulkan back end: one export */
 static const MkwVkRenderer *load_vulkan(const char *dll) {
     char path[MAX_PATH];
@@ -409,6 +443,7 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
     char *slash = n ? (strrchr(path, '\\') ? strrchr(path, '\\') : strrchr(path, '/')) : NULL;   /* (linux: '/') */
     if (!slash || (size_t)(slash + 1 - path) + strlen(dll) >= sizeof path) return NULL;   /* (a path near MAX_PATH) */
     memcpy(slash + 1, dll, strlen(dll) + 1);
+    dev_dll_swap(path);
     HMODULE m = LoadLibraryA(path);
     if (!m) {
 #ifdef _WIN32

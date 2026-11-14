@@ -169,7 +169,7 @@ class SprintTests(unittest.TestCase):
         include = ["-I", str(ROOT / "gpu" / "vk"), "-I", str(ROOT / "gpu")]
         with tempfile.TemporaryDirectory(prefix="hookshot-sprint-") as tmp:
             tmp = Path(tmp)
-            (tmp / "t.c").write_text(test_bound_keys.PRELUDE + code + MAIN, encoding="utf-8")
+            (tmp / "t.c").write_text((test_bound_keys.PRELUDE + code + MAIN).replace("HOS_FOPEN_HEADER", (ROOT / "host" / "hos_fopen_read.h").as_posix()), encoding="utf-8")
             (tmp / "layout.cpp").write_text(LAYOUT % layout, encoding="utf-8")
             binary = tmp / ("t.exe" if sys.platform == "win32" else "t")
             for command in ([cc, "-std=gnu11", "-Wall", "-Wno-unused-function", *include, "-c", str(tmp / "t.c"),

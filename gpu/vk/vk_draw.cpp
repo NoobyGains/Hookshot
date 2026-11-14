@@ -74,6 +74,7 @@
 #include "shaders/taau_upscale_comp_spv.h"
 #include "shaders/shadow_stab_comp_spv.h"
 #include "shaders/movie_upscale_comp_spv.h"
+#include "../../host/hos_fopen_write.h"   // (the pipeline caches, lists and markers: not through a link)
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 #ifndef HOOKSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "hookshot_env.h"
@@ -81,6 +82,7 @@
 #include "vk_programs.h"
 #include "vk_pipelines.h"
 #include "warm_bounded.h"
+#define CRASH_MARKERS_OPEN_WRITE(path) hos_fopen_write(path, "wb")   // (the markers: not written through a link)
 #include "crash_markers.h"   // (the files that count the starts that crashed in a step: a close puts them back)
 #include "compute_gate.h"
 #include "compute_pin.h"
@@ -800,8 +802,14 @@ std::atomic<int64_t> pcache_built_since_save{0};
 // most precompiled pipelines as not found in the app's cache (~460 of ~12,900 here), which it then serves from its own.
 std::atomic<size_t> pcache_saved_size{0};
 /// A pipeline cache file's data, or nothing when it cannot be read or was made by another device or driver
+/// (hookshot: a file larger than kPcacheMax is not read: a large or sparse one from elsewhere would be handed to the driver whole)
+constexpr uint64_t kPcacheMax = uint64_t{4} << 30;   // (NVIDIA's after a full preparation: about 1.1 GB)
 PipelineCacheFile pcache_file_read(const std::string& path) {
-    return PipelineCacheFile::read(path, [](const uint8_t* head, uint64_t size) {
+    return PipelineCacheFile::read(path, [&path](const uint8_t* head, uint64_t size) {
+        if (size > kPcacheMax) {
+            logf("vk: %s: %llu MB, larger than a pipeline cache is: not read", path.c_str(), (unsigned long long)(size >> 20));
+            return false;
+        }
         uint32_t head_size = 0, version = 0, vendor = 0, device = 0;
         std::memcpy(&head_size, head, 4);
         std::memcpy(&version, head + 4, 4);
@@ -1329,7 +1337,7 @@ driver_faults::Quarantine& fault_quarantine() {
     static std::once_flag once;
     std::call_once(once, [] {   // (the earlier runs' faults, this device's driver only)
         std::string text;
-        if (FILE* f = fopen(driver_faults_path().c_str(), "rb")) {
+        if (FILE* f = hos_fopen_read_binary(driver_faults_path().c_str())) {
             char b[4096];
             size_t n;
             while ((n = fread(b, 1, sizeof b, f)) > 0) text.append(b, n);
@@ -1351,7 +1359,7 @@ void driver_fault_note(uint64_t key) {
     static std::mutex mu;
     std::lock_guard lk(mu);
     const std::string path = driver_faults_path();
-    FILE* f = fopen(path.c_str(), "ab");
+    FILE* f = hos_fopen_write(path.c_str(), "ab");
     if (!f) {   // (a folder the game cannot write to: Program Files)
         static bool told;
         if (!told) told = true, logf("vk: %s could not be written: the faulted programs are kept out for this run only", path.c_str());
@@ -1837,17 +1845,21 @@ void precompile_built_write(size_t notes) {
     // ("kept 0 of 32"), so the first play after a preparation found none of the noted pipelines in a cache and compiled them
     // in play with draws left out. Left unwritten, the first play start builds them itself, and its cache does answer)
     if (env_on("HOOKSHOT_PREPARE_ONLY")) return;
-    if (FILE* f = fopen(precompile_built_path().c_str(), "wb")) {
+    if (FILE* f = hos_fopen_write(precompile_built_path().c_str(), "wb")) {
         const uint64_t rec[2] = {program_cache_stamp(), (uint64_t)notes};
         fwrite(rec, 8, 2, f);
         fclose(f);
     }
 }
 /// The notes of this build (hookshot_pipelines.bin), each pipeline once
-/// (hookshot) Targets a pipeline can be made with: at most 8 colour targets, a sample count Vulkan has, a topology it has.
-/// The notes and the state list are files: what they say is checked before a pipeline is made from it
+/// (hookshot) Targets a pipeline can be made with: at most 8 colour targets, a sample count Vulkan has and this device draws
+/// with (a shareable list's 64 reached the driver as the pipeline's), a topology it has. The notes and the state list are
+/// files: what they say is checked before a pipeline is made from it
 bool targets_ok(uint32_t n, uint32_t samples, uint32_t topo) {
-    return n <= 8 && samples >= 1 && samples <= 64 && !(samples & (samples - 1)) && topo <= VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    if (!(n <= 8 && samples >= 1 && samples <= 64 && !(samples & (samples - 1)) && topo <= VK_PRIMITIVE_TOPOLOGY_PATCH_LIST))
+        return false;
+    return !dev.physical ||   // (no device to ask: the pipeline is not made either)
+           (samples & (dev.props.limits.framebufferColorSampleCounts | dev.props.limits.framebufferDepthSampleCounts)) != 0;
 }
 /// (hookshot) Formats a pipeline can be made with: each colour target's none or one this device draws to, the depth target's
 /// one it uses as depth. They come from the notes and the shareable state list, and any number reached the driver as a
@@ -1864,11 +1876,21 @@ bool formats_ok(uint32_t n, const uint32_t color[8], uint32_t has_depth, uint32_
     return !has_depth || depth == VK_FORMAT_UNDEFINED ||
            (is_depth_format((VkFormat)depth) && supports(depth, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT));
 }
+/// (hookshot) Vertex streams a pipeline can be made with: each stride within Vulkan's least maxVertexInputBindingStride (2048)
+/// and each divisor within 65535. They come from the notes and the shareable state list (the game's own are under 100 and 0-1),
+/// and any number reached vkCreateGraphicsPipelines, which a driver need not survive
+bool streams_ok(const uint32_t stride[16], const uint32_t divisor[16]) {
+    for (int i = 0; i < 16; i++)
+        if (stride[i] > 2048 || divisor[i] > 0xFFFF) return false;
+    return true;
+}
 /// (hookshot) a note read from hookshot_pipelines.bin: its counts in range, its booleans 0 or 1, and no host pointers (the
 /// render targets' objects of the run that wrote it mean nothing here)
 bool note_sane(PipeNote& n) {
+    uint32_t stride[16], divisor[16];
+    for (int i = 0; i < 16; i++) stride[i] = n.s.vstream[i].stride, divisor[i] = n.s.vstream[i].divisor;
     if (!targets_ok(n.n, n.samples, n.topo) || n.s.nvattr < 0 || n.s.nvattr > 16 ||
-        !formats_ok(n.n, n.color_format, n.has_depth, n.depth_format))
+        !formats_ok(n.n, n.color_format, n.has_depth, n.depth_format) || !streams_ok(stride, divisor))
         return false;
     n.s.rt = nvn_p_set_rt{};
     for (bool* b : {&n.s.has_prog, &n.s.restart, &n.s.depth_clamp, &n.s.raster_discard, &n.s.render_enabled}) {
@@ -1881,7 +1903,7 @@ bool note_sane(PipeNote& n) {
 }
 std::vector<std::unique_ptr<PipeNote>> pipe_notes_read() {
     std::vector<std::unique_ptr<PipeNote>> notes;
-    if (FILE* f = fopen(pipe_notes_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(pipe_notes_path().c_str())) {
         uint64_t head[2] = {0, 0};
         if (fread(head, 8, 2, f) == 2 && head[0] == program_cache_stamp() && head[1] == sizeof(PipeNote)) {
             std::unordered_set<uint64_t> seen;
@@ -1927,7 +1949,7 @@ void notes_open_locked(const std::vector<std::unique_ptr<PipeNote>>* known) {
     static const uint64_t stamp = program_cache_stamp();
     const std::string path = pipe_notes_path();
     uint64_t head[2] = {0, 0};
-    if (FILE* f = fopen(path.c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(path.c_str())) {
         if (fread(head, 8, 2, f) != 2) head[0] = 0;
         fclose(f);
     }
@@ -1936,14 +1958,14 @@ void notes_open_locked(const std::vector<std::unique_ptr<PipeNote>>* known) {
     if (same && known) {
         for (const auto& n : *known) noted.insert(n->key);
     } else if (same) {
-        if (FILE* f = fopen(path.c_str(), "rb")) {
+        if (FILE* f = hos_fopen_read_binary(path.c_str())) {
             auto rec = std::make_unique<PipeNote>();
             if (_fseeki64(f, 16, SEEK_SET) == 0)
                 while (fread(rec.get(), sizeof(PipeNote), 1, f) == 1) noted.insert(rec->key);
             fclose(f);
         }
     }
-    note_file = fopen(path.c_str(), same ? "ab" : "wb");
+    note_file = hos_fopen_write(path.c_str(), same ? "ab" : "wb");
     if (note_file && !same) {
         const uint64_t h[2] = {stamp, sizeof(PipeNote)};
         fwrite(h, 8, 2, note_file);
@@ -1986,7 +2008,7 @@ std::string computes_path() {
 }
 std::unordered_set<uint64_t> computes_read() {
     std::unordered_set<uint64_t> keys;
-    if (FILE* f = fopen(computes_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(computes_path().c_str())) {
         char magic[8] = {};
         if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kComputesMagic, 8))
             for (uint64_t k = 0; fread(&k, 8, 1, f) == 1;) keys.insert(k);
@@ -2001,7 +2023,7 @@ void compute_note(uint64_t key) {
     if (!compute_note_file) {
         computes_noted = computes_read();
         const bool append = !computes_noted.empty();   // (none read: a new file, or one that is not a list)
-        compute_note_file = fopen(computes_path().c_str(), append ? "ab" : "wb");
+        compute_note_file = hos_fopen_write(computes_path().c_str(), append ? "ab" : "wb");
         if (compute_note_file && !append) fwrite(kComputesMagic, 1, 8, compute_note_file);
     }
     if (compute_note_file && computes_noted.insert(key).second) fwrite(&key, 8, 1, compute_note_file), fflush(compute_note_file);
@@ -2019,7 +2041,7 @@ std::unordered_set<uint64_t> compute_variants_noted;   // (mix(key, variant))
 std::string compute_variants_path() { return computes_path().substr(0, computes_path().size() - strlen("hookshot_computes.bin")) + "hookshot_compute_variants.bin"; }
 std::vector<std::pair<uint64_t, uint64_t>> compute_variants_read() {
     std::vector<std::pair<uint64_t, uint64_t>> pairs;
-    if (FILE* f = fopen(compute_variants_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(compute_variants_path().c_str())) {
         char magic[8] = {};
         if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, kComputeVariantsMagic, 8))
             for (uint64_t r[2]; fread(r, 8, 2, f) == 2;) pairs.push_back({r[0], r[1]});
@@ -2034,7 +2056,7 @@ void compute_variant_note(uint64_t key, uint64_t variant) {
     if (!compute_variant_file) {
         const auto had = compute_variants_read();
         for (const auto& [k, v] : had) compute_variants_noted.insert(mix(k, v));
-        compute_variant_file = fopen(compute_variants_path().c_str(), had.empty() ? "wb" : "ab");
+        compute_variant_file = hos_fopen_write(compute_variants_path().c_str(), had.empty() ? "wb" : "ab");
         if (compute_variant_file && had.empty()) fwrite(kComputeVariantsMagic, 1, 8, compute_variant_file);
     }
     if (compute_variant_file && compute_variants_noted.insert(mix(key, variant)).second) {
@@ -2152,7 +2174,8 @@ bool state_v1_portable(StateRec& r) {
 }
 /// A version 2 record for this device (false: it cannot be, its counts out of range or a format this GPU does not draw to)
 bool state_v2_resolve(const StateRec2& v, StateRec& r) {
-    if (v.nanswers > std::size(v.answers) || v.nquestions > std::size(v.questions) || v.nvattr > 16 || !targets_ok(v.n, v.samples, v.topo))
+    if (v.nanswers > std::size(v.answers) || v.nquestions > std::size(v.questions) || v.nvattr > 16 || !targets_ok(v.n, v.samples, v.topo) ||
+        !streams_ok(v.stride, v.divisor))
         return false;
     r = StateRec{};
     std::memcpy(r.code, v.code, sizeof r.code);
@@ -2175,7 +2198,7 @@ bool state_v2_resolve(const StateRec2& v, StateRec& r) {
 std::vector<StateRec> state_list_read(const std::string& path, int* version = nullptr) {
     std::vector<StateRec> out;
     if (version) *version = 0;
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(path.c_str());
     if (!f) return out;
     char magic[8];
     uint32_t size = 0;
@@ -2186,7 +2209,7 @@ std::vector<StateRec> state_list_read(const std::string& path, int* version = nu
             while (fread(&r, sizeof r, 1, f) == 1) {
                 if (r.nanswers > std::size(r.answers) || r.nquestions > std::size(r.questions) || r.nvattr > 16 ||
                     !targets_ok(r.n, r.samples, r.topo) || !formats_ok(r.n, r.color_format, r.has_depth, r.depth_format) ||
-                    !state_v1_portable(r))
+                    !streams_ok(r.stride, r.divisor) || !state_v1_portable(r))
                     continue;   // (hookshot: a pipeline is made from the rest: its counts must be ones it can have)
                 out.push_back(r);
             }
@@ -2205,7 +2228,7 @@ std::vector<StateRec> state_list_read(const std::string& path, int* version = nu
 /// resolved, no device asked (precompile_run reads the shipped list at every start for these alone, some 20 MB of it pipelines)
 std::vector<uint64_t> state_list_computes(const std::string& path) {
     std::vector<uint64_t> keys;
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(path.c_str());
     if (!f) return keys;
     char magic[8];
     uint32_t size = 0;
@@ -2269,7 +2292,7 @@ std::unordered_set<uint64_t> state_seen;
 void state_open_locked() {
     const std::string path = state_list_path("hookshot_pipeline_states.bin");
     bool keep = false;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(path.c_str())) {
         char magic[8];
         uint32_t size = 0;
         const bool v2 = fread(magic, 8, 1, f) == 1 && fread(&size, 4, 1, f) == 1 && !memcmp(magic, kStateMagic2, 8) &&
@@ -2287,7 +2310,7 @@ void state_open_locked() {
         }
     }
     if (keep) cut_part_record(path, 12, sizeof(StateRec2));   // (the magic and the record size)
-    state_file = fopen(path.c_str(), keep ? "ab" : "wb");
+    state_file = hos_fopen_write(path.c_str(), keep ? "ab" : "wb");
     if (state_file && !keep) {
         const uint32_t size = sizeof(StateRec2);
         fwrite(kStateMagic2, 8, 1, state_file), fwrite(&size, 4, 1, state_file);
@@ -2356,7 +2379,7 @@ std::string state_list_bytes(bool* present) {
     if (state_file) fflush(state_file);
     std::string bytes;
     *present = false;
-    if (FILE* f = fopen(state_list_path("hookshot_pipeline_states.bin").c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(state_list_path("hookshot_pipeline_states.bin").c_str())) {
         *present = true;
         char b[1 << 16];
         for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) bytes.append(b, n);
@@ -4056,7 +4079,7 @@ bool menu_env_on(const char* env_name, const char* ini_key_name, bool def = fals
     ini = ini.substr(0, ini.find_last_of("\\/") + 1) + "hookshot_options.ini";
     const size_t klen = strlen(ini_key_name);
     int v = -1, version = 0;
-    if (FILE* f = fopen(ini.c_str(), "r")) {
+    if (FILE* f = hos_fopen_read(ini.c_str())) {
         char line[80];
         while (fgets(line, sizeof line, f)) {
             if (!strncmp(line, ini_key_name, klen) && line[klen] == '=') v = atoi(line + klen + 1);
@@ -6230,7 +6253,7 @@ void probe_dump_all(const char* why) {
     snprintf(path, sizeof path, "probe_all_%d.txt", n++);
     logf("vk: %s: %s, frame %llu", why, path, (unsigned long long)texture_frame_no());
     std::lock_guard lk(probe_mu);
-    if (FILE* o = fopen(path, "w")) {
+    if (FILE* o = hos_fopen_write(path, "w")) {
         const uint64_t now = texture_frame_no();
         for (uint64_t f = now >= 15 ? now - 15 : 0; f <= now; f++) {
             const uint32_t slot = (uint32_t)(f % kProbeFrames);
@@ -6266,7 +6289,7 @@ void probe_log(uint64_t f) {
     };
     char path[64];
     snprintf(path, sizeof path, "probe_%llu.txt", (unsigned long long)f);
-    if (FILE* o = fopen(path, "w")) {   // (scripts/probe.py aligns the frames by program and target)
+    if (FILE* o = hos_fopen_write(path, "w")) {   // (scripts/probe.py aligns the frames by program and target)
         for (const uint32_t slot : {a, b, c})
             for (uint32_t i = 0; i < probe_n[slot]; i++) {
                 const ProbeEntry& e = probe_meta[slot][i];
@@ -6662,7 +6685,7 @@ void stats_tick() {
         if (now < next_check.load(std::memory_order_relaxed)) return;
         next_check.store(now + 500, std::memory_order_relaxed);
         const std::string trigger = std::string(dir) + "/draw_stats.now";   // ('/': both systems take it; '\\' made a file beside the folder on Linux)
-        FILE* f = fopen(trigger.c_str(), "rb");
+        FILE* f = hos_fopen_read_binary(trigger.c_str());   // (a bare name from hookshot_env.txt lands in the game folder: no FIFO waited on)
         if (!f) return;
         fclose(f);
         std::remove(trigger.c_str());
@@ -6756,7 +6779,7 @@ void stats_tick() {
     };
     std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) { return rank(a.second) < rank(b.second); });
     const std::string path = std::string(dir) + "/draw_stats_" + std::to_string(at) + ".txt";
-    if (FILE* f = fopen(path.c_str(), "wb")) {
+    if (FILE* f = hos_fopen_write(path.c_str(), "wb")) {
         fprintf(f, "# frame %lld: %u draws, %zu programs (query result %d). kind prog draws | vs task mesh | clip_in clip_out | fs | note\n",
                 (long long)at, n, rows.size(), (int)res);
         for (const auto& [prog, x] : rows) {
@@ -9319,7 +9342,7 @@ int64_t file_clock_now() {
 /// The seed's contents, hashed four words at a time: ~0.1 s for its 540 MB read from memory, 0.3-0.6 s from the disk (a byte at a
 /// time, as hash_bytes, 0.45 s from memory). Only after the file was written again
 bool seed_file_hash(const std::string& path, uint64_t* out) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(path.c_str());
     if (!f) return false;
     constexpr uint64_t p1 = 0x9E3779B185EBCA87ull, p2 = 0xC2B2AE3D27D4EB4Full;
     const auto mix = [](uint64_t h, uint64_t w) {
@@ -9348,7 +9371,7 @@ bool seed_file_hash(const std::string& path, uint64_t* out) {
 /// The record: 0 none, 1 the translator alone (written before the seed was), 2 both. A record without the time it was written
 /// at (four words) never takes the shortcut: its seed is hashed, and the record written again with it
 int prepared_read(const std::string& path, PreparedFor* had) {
-    FILE* f = fopen(path.c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(path.c_str());
     if (!f) return 0;
     uint64_t r[6]{};
     const size_t n = fread(r, 8, 6, f);
@@ -9360,7 +9383,7 @@ int prepared_read(const std::string& path, PreparedFor* had) {
 }
 void prepared_write(const std::string& path, const PreparedFor& now) {
     const uint64_t r[6] = {now.stamp, now.seed_hash, now.seed_size, (uint64_t)now.seed_time, (uint64_t)file_clock_now(), now.warmed};
-    if (FILE* f = fopen(path.c_str(), "wb")) fwrite(r, 8, 6, f), fclose(f);
+    if (FILE* f = hos_fopen_write(path.c_str(), "wb")) fwrite(r, 8, 6, f), fclose(f);
 }
 /// Whether to prepare (and why), and what for: *now, written once the prepare is done. No seed: the translator alone, as before.
 /// *hash_ms: how long the seed's hash took (0: not taken). now->warmed is the record's, for this translator: the caller's to renew
@@ -9413,7 +9436,7 @@ bool prepare_is_update() {
     // (opt-in, RX_VK_PREPARE_BACKGROUND=1: when the translator changed, the program cache is gone too, and the first area then
     // translated thousands of programs in play: 1 fps and black frames for minutes, which looked broken. Before the game is the default)
     if (env_on("RX_VK_PREPARE_AGAIN") || !env_on("RX_VK_PREPARE_BACKGROUND")) return false;
-    FILE* f = fopen(prepared_path().c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(prepared_path().c_str());
     if (!f) return false;
     uint64_t have = 0;
     const bool read = fread(&have, 8, 1, f) == 1;   // (the record's first word, the translator's stamp: see PreparedFor)
@@ -9620,7 +9643,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
         logf("vk: the shaders are prepared, but their driver's part was made for another driver or other settings: made again%s",
              libraries ? "" : " (no stage libraries: the predicted pipelines alone)");
         if (libraries) {
-            if (FILE* f = fopen(warming.c_str(), "rb")) {
+            if (FILE* f = hos_fopen_read_binary(warming.c_str())) {
                 fclose(f);
                 logf("vk: the last start did not finish the driver's part of the shaders: left out");
             } else {
@@ -9651,7 +9674,7 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background, b
     bool warm = libraries && !background;
     bool warm_cs = !env_on("RX_VK_NO_WARM") && !background;
     if (background) {
-    } else if (FILE* f = fopen(warming.c_str(), "rb")) {
+    } else if (FILE* f = hos_fopen_read_binary(warming.c_str())) {
         fclose(f);
         warm = warm_cs = false;
         logf("vk: the last start did not finish the driver's part of the shaders: left out");
@@ -9854,7 +9877,7 @@ bool precompile_warm(void (*progress)(size_t done, size_t total)) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string warming = precompile_built_path() + ".warming";
     int ended_inside = 0;
-    if (FILE* f = fopen(warming.c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(warming.c_str())) {
         if (fscanf(f, "%d", &ended_inside) != 1) ended_inside = 1;
         fclose(f);
     }
@@ -9917,7 +9940,7 @@ bool precompile_warm(void (*progress)(size_t done, size_t total)) {
     const auto build_notes = [w](size_t i) {
         static thread_local bool off = (ub_thread_off(), true);   // (a background thread: see ub_thread_off)
         // (the thread's own handle on the notes, closed when the thread ends: a bare FILE* stayed open for the process's life)
-        static thread_local std::unique_ptr<FILE, int (*)(FILE*)> in(fopen(w->notes_path.c_str(), "rb"), fclose);
+        static thread_local std::unique_ptr<FILE, int (*)(FILE*)> in(hos_fopen_read_binary(w->notes_path.c_str()), fclose);
         static thread_local std::unique_ptr<PipeNote> note = std::make_unique<PipeNote>();
         (void)off;
         const auto& list = w->by_prog.at(w->progs[i]);
@@ -10064,7 +10087,7 @@ void precompile_at_create() {
             const Program& p = *kept[i];
             const auto list = notes_of.find(p.key);
             if (p.compute || list == notes_of.end()) continue;
-            if (!in) in = fopen(notes_path.c_str(), "rb");
+            if (!in) in = hos_fopen_read_binary(notes_path.c_str());
             for (const NoteRef* r : list->second) {
                 if (r->variant != p.variant || !pipe_note_at(in, r->at, note.get())) continue;
                 bool cold = false;
@@ -10118,7 +10141,7 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
     // the file back as the start found it, crash_markers.h)
     const std::string running = pipe_notes_path() + ".running";
     int ended_inside = 0;
-    if (FILE* f = fopen(running.c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(running.c_str())) {
         if (fscanf(f, "%d", &ended_inside) != 1) ended_inside = 1;
         fclose(f);
         if (ended_inside >= 2) {
@@ -10342,14 +10365,14 @@ void precompile_run(void (*progress)(size_t done, size_t total)) {
 void prepare_guess(size_t out[3]) {
     out[0] = out[1] = out[2] = 0;
     const auto size_of = [](const std::string& path) -> int64_t {
-        FILE* f = fopen(path.c_str(), "rb");
+        FILE* f = hos_fopen_read_binary(path.c_str());
         if (!f) return 0;
         _fseeki64(f, 0, SEEK_END);
         const int64_t n = _ftelli64(f);
         fclose(f);
         return n;
     };
-    if (FILE* f = fopen(seed_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(seed_path().c_str())) {
         char head[16]{};
         uint32_t programs = 0;
         if (fread(head, 1, 16, f) == 16 && !memcmp(head, "HKSEED01", 8)) std::memcpy(&programs, head + 8, 4);
@@ -10376,7 +10399,7 @@ void predicted_sample_write(const std::vector<std::unique_ptr<PipeNote>>& predic
 // kept from the first try comes back from its cache at once (a second prediction over a full driver cache: 7.9 s for 43,414)
 std::string predict_pending_path() { return pipe_notes_path() + ".predicting"; }
 bool predict_pending() {
-    FILE* f = fopen(predict_pending_path().c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(predict_pending_path().c_str());
     if (!f) return false;
     fclose(f);
     return true;
@@ -10394,7 +10417,7 @@ void predict_run(void (*progress)(size_t done, size_t total)) {
     // time or not: only one that crashed or hung there counts
     int began = 0;
     bool resumed = false;
-    if (FILE* f = fopen(predict_pending_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(predict_pending_path().c_str())) {
         if (fscanf(f, "%d", &began) != 1) began = 1;
         fclose(f);
         resumed = true;
@@ -10557,7 +10580,7 @@ void predicted_sample_write(const std::vector<std::unique_ptr<PipeNote>>& predic
     for (size_t i = 0; i < predicted.size() && pick.size() < kSample; i += std::max<size_t>(1, predicted.size() / kSample))
         pick.push_back(*predicted[i]);
     const std::string path = predicted_sample_path();
-    if (FILE* f = fopen(path.c_str(), "wb")) {
+    if (FILE* f = hos_fopen_write(path.c_str(), "wb")) {
         const uint64_t head[3] = {program_cache_stamp(), sizeof(PipeNote), pick.size()};
         const bool ok = fwrite(head, 8, 3, f) == 3 && fwrite(pick.data(), sizeof(PipeNote), pick.size(), f) == pick.size();
         if (fclose(f) != 0 || !ok) remove(path.c_str());
@@ -10607,7 +10630,7 @@ void predicted_check() {
     // the play caches' and the stage libraries' asks do: without it the flag is invalid and the "ask" would compile every one)
     if (!dev.vk13.pipelineCreationCacheControl) return;
     std::vector<PipeNote> sample;
-    if (FILE* f = fopen(predicted_sample_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(predicted_sample_path().c_str())) {
         uint64_t head[3]{};
         if (fread(head, 8, 3, f) == 3 && head[0] == program_cache_stamp() && head[1] == sizeof(PipeNote) && head[2] <= 64) {
             sample.resize((size_t)head[2]);
@@ -11276,7 +11299,7 @@ void pipeline_cache_play() {
 // ---- (hookshot) What the programs' loader asks of the pipelines (vk_pipelines.h) ----
 bool precompile_covers_notes() {
     uint64_t rec[2] = {0, 0};
-    FILE* f = fopen(precompile_built_path().c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(precompile_built_path().c_str());
     if (!f) return false;
     const bool ok = fread(rec, 8, 2, f) == 2 && rec[0] == program_cache_stamp();
     fclose(f);
@@ -11285,7 +11308,7 @@ bool precompile_covers_notes() {
 std::string pipe_notes_file() { return pipe_notes_path(); }
 std::vector<NoteRef> pipe_notes_refs() {
     std::vector<NoteRef> refs;
-    FILE* f = fopen(pipe_notes_path().c_str(), "rb");
+    FILE* f = hos_fopen_read_binary(pipe_notes_path().c_str());
     if (!f) return refs;
     uint64_t head[2] = {0, 0};
     if (fread(head, 8, 2, f) == 2 && head[0] == program_cache_stamp() && head[1] == sizeof(PipeNote)) {

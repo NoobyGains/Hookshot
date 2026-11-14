@@ -28,6 +28,7 @@ import shutil
 import stat
 import struct
 import sys
+import tempfile
 from time import monotonic
 
 
@@ -401,6 +402,18 @@ def long_path(p):
     return "\\\\?\\" + p
 
 
+# (Windows) a reparse point that is a link: its tag is a name surrogate, the bit IsReparseTagNameSurrogate reads and the game
+# itself refuses (host/hos_fopen_write.h): a symbolic link, a junction (mount point), WSL's link, the container links
+# (WCI_LINK, GLOBAL_REPARSE) and any later one. OneDrive marks its files and folders with reparse points of its own, which
+# are not. nx2/make_game.py tests the same bit
+NAME_SURROGATE = 0x20000000
+
+
+def link_tag(tag):
+    """Whether a reparse point's tag is a link's (a name surrogate)"""
+    return bool(tag & NAME_SURROGATE)
+
+
 def package_parts(rel):
     parts = rel.split("/")
     if (not rel or "\\" in rel or any(not p or p in (".", "..") or p[-1] in " ." or
@@ -410,8 +423,12 @@ def package_parts(rel):
     return parts
 
 
-def is_link(info):
-    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+def is_link(info, links_only=False):
+    """A link or reparse point. links_only: only reparse points that are links (link_tag: name surrogates) count"""
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if reparse and links_only:
+        reparse = link_tag(getattr(info, "st_reparse_tag", 0))
+    return stat.S_ISLNK(info.st_mode) or bool(reparse)
 
 
 class Destination:
@@ -441,8 +458,9 @@ class Destination:
         return os.path.join(at, parts[-1])
 
 
-def extraction_path(out, part, rel, temporary_suffix=".part"):
-    """A package path stays under its part, without following existing output links."""
+def extraction_path(out, part, rel, temporary_suffix=".part", links_only=False):
+    """A package path stays under its part, without following existing output links. links_only (hookshot): only reparse
+    points that are links count (a game folder OneDrive keeps, read back after the unpack); the unpack itself refuses any"""
     parts = package_parts(rel)
     root = long_path(os.path.realpath(os.path.abspath(out)))
     base = os.path.join(root, part)
@@ -461,7 +479,7 @@ def extraction_path(out, part, rel, temporary_suffix=".part"):
             info = os.lstat(path)
         except FileNotFoundError:
             continue
-        if is_link(info):
+        if is_link(info, links_only):
             raise SystemExit("extraction path is a link or reparse point: %s" % path)
         if path == temporary and info.st_nlink > 1:
             raise SystemExit("extraction temporary file has other hard links: %s" % path)
@@ -733,10 +751,22 @@ def stand_in_damaged(romfs, progress=None, damaged=None):
         damaged = damaged_game_files(romfs, progress)
     excluded = set(damaged)
     for path in damaged:
+        if os.path.islink(long_path(path)):   # (hookshot: this tool unpacks no links; one is left as it is)
+            continue
         other = stand_in_for(path, excluded)
         if other:
-            shutil.copyfile(long_path(other), long_path(path + ".part"))
-            os.replace(long_path(path + ".part"), long_path(path))
+            # (hookshot) copied into a new file of its own beside it, not a fixed <name>.part, which a folder from
+            # elsewhere could hold as a link to a file outside it
+            fd, staged = tempfile.mkstemp(prefix=".standin-", dir=long_path(os.path.dirname(path)))
+            try:
+                with os.fdopen(fd, "wb") as g, open(long_path(other), "rb") as f:
+                    shutil.copyfileobj(f, g)
+                os.chmod(staged, 0o644)   # (as the unpacked files: mkstemp's are the owner's only)
+                os.replace(staged, long_path(path))
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    os.unlink(staged)
+                raise
         done.append((path, other))
     return done
 

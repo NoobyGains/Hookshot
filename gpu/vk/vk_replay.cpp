@@ -32,6 +32,7 @@
 #include "vk_temporal.h"
 #include "vk_fsr3_inputs.h"   // (the camera jitter while AMD FSR 3.1 upscales)
 #include "status_line.h"
+#include "../../host/hos_fopen_write.h"   // (hookshot_counters.jsonl: not written through a link)
 #include "vk_reflex.h"
 #include "vk_antilag.h"
 #include "vk_draw.h"
@@ -4115,7 +4116,7 @@ void counters_tick(int64_t now_ns) {
             const std::string dir(exe, n);
             path = dir.substr(0, dir.find_last_of("\\/") + 1) + "hookshot_counters.jsonl";
         }
-        FILE* f = fopen(path.c_str(), "w");
+        FILE* f = hos_fopen_write(path.c_str(), "w");
         if (f) fprintf(f, "{\"counters\":1,\"version\":\"%s\",\"every_s\":%g}\n", build_version(), every);
         logf("vk: HOS_COUNTERS: every %g s to %s%s", every, path.c_str(), f ? "" : " (could not be made)");
         return f;
