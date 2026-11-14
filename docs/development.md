@@ -171,6 +171,7 @@ See [the format and history rules](temporal-history.md#psychov35-with-dlssdlaa-a
 | `HOOKSHOT_NO_UPDATE_CHECK=1` | No look for a newer release at the start |
 | `HOS_TRACE=1` | Every Horizon call logged, as `--trace` does |
 | `RX_BACKEND=<name>` | Unset or `vulkan`: `hookshot_vk.dll`; any other value: the WebGPU renderer, when the exe was built with one |
+| `HOS_DEV_DLL_SWAP=1` | Before loading `hookshot_vk.dll` (`hookshot_vk.so` on Linux), moves a staged `hookshot_vk.dll.next` (`hookshot_vk.so.next`) over it and keeps the old one as `.prev` (`scripts/stage_renderer.py`). Off unless set |
 | `HOS_GPU_ALLOC_RETRY=0` | A model's material-block allocations from a full heap (the OptimizeChangeBank thread's two CPU buffers and two GPU-memory calls in f_804566e0) not tried in the heap's parents, as shipped (`host/oot_heap_retry.c`, issue 1697) |
 | `HOS_GPU_ALLOC_TEST_FAIL=<n>` or `<gpu>,<cpu>` | A test: the first n of those allocations of each kind (or that many of the GPU memory and of the CPU buffers) refused by the heap they name, as a full heap would, so the retry runs |
 | `HOS_MEMINFO_OLD=1` | The used memory the game is told (`QueryMemoryInfo`, svc `GetInfo` 7 and 22) is the program and the system's share alone, as before. By default it adds the heap and the pages the game mapped through `AllocateMemoryPages`, at most the console's total (`hos_used_memory`, `host/hos_mem.c`): told less, OoT kept mapping pages for its caches (7.9 GB in a long session). For A/B |
@@ -503,6 +504,24 @@ python -I scripts/dev_packs.py rt   ../base-main ../rt-my-fix my-fix
 - **One job at a time per base:** `base`, `pack`, `rt` and `warm` hold `<base>/dev_packs.busy` while they run.
 
 For numbers, compare the runtime with one made by `rt` from no pack: same base, same caches, one difference.
+
+### Testing a renderer change without moving the base
+
+While the game runs on Windows, `hookshot_vk.dll` is locked, so a build cannot write over it. Build the renderer
+outside the game folder and stage it as `hookshot_vk.dll.next` (`hookshot_vk.so.next` on Linux); with
+`HOS_DEV_DLL_SWAP=1` in the game folder's `hookshot_env.txt`, the next start moves `.next` over `hookshot_vk.dll`
+(`hookshot_vk.so`) before `LoadLibraryA`, keeping the previous file as `hookshot_vk.dll.prev` (`.so.prev`).
+
+```
+RX_VK_ONLY=1 RX_RELEASE=1 OOT_WORK=<work-dir> python -I nx2/build.py --standalone   # (PowerShell: set the three first)
+python -I scripts/stage_renderer.py <work-dir>/sa/build/hookshot_vk.dll <game-folder>
+python -I scripts/hookshot_ctl.py quit
+```
+
+`stage_renderer.py` checks that the new renderer's `MKWVK_API_VERSION` matches the game executable's before it writes
+anything, and copies through a `.staging` file in the game folder so a start during the copy never sees half a file. On
+Linux it also checks that every symbol the `.so` needs without providing is exported by the game executable or one of its
+shared libraries (`nm -D`), catching a mismatch before `dlopen` would fall back to WebGPU.
 
 ## The pipeline state list
 
