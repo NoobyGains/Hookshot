@@ -44,12 +44,18 @@ static BOOL move_fixture(LPCWSTR from, LPCWSTR to) {
     part_end = source.index("} Part;") + len("} Part;")
     code += source[source.rfind("typedef struct", 0, part_end):part_end] + "\n"
     for marker in ("static int home_path(", "static void rmtree(", "static void mkdirs(", "static void read_small(", "static int part_folder(",
-                   "static int copy_part_tree(", "static BOOL move_retry(", "static int publish_install(", "static int reuse_part("):
+                   "static int copy_part_tree(", "static BOOL move_retry(", "static int publish_install(", "static char *next_line(",
+                   "static int list_name_ok(", "static int note_reused(", "static void read_small_all(", "static int reuse_part(",
+                   "static void restore_reused(const wchar_t *versions, const char *tag, const wchar_t *install) {"):
         code += function(source, marker) + "\n"
     code += r'''
 int wmain(int argc, wchar_t **argv) {
     if (argc != 5) return 20;
     int mode = _wtoi(argv[1]);
+    if (mode == 6) {   /* (restore_reused: an update that failed gives the installed version its folders back) */
+        restore_reused(argv[2], "v-new", argv[3]);
+        return 0;
+    }
     if (mode == 4 || mode == 5) {
         Part part = {0};
         strcpy(part.sha,"authored-checksum"); strcpy(part.dest,"."); strcpy(part.from,"-"); strcpy(part.to,"-");
@@ -116,6 +122,16 @@ int wmain(int argc, wchar_t **argv) {
         standard_candidate = versions / "standard.part"
         run(5, versions, standard_candidate, 1)
         assert not old.exists() and (standard_candidate / "HookshotBuilder/tools/python/keep").read_text() == "original reusable part"
+        assert (standard_candidate / "reused.txt").read_text() == "HookshotBuilder/tools/python\n"   # (restore_reused's list)
+        # (the update then failed: the installed version has its folder back, only that one, and the staging has none of it; one
+        # over a folder this attempt unpacked itself, which the installed version has not got back, moves nothing)
+        run(6, versions, standard_candidate, 0)
+        assert (old / "keep").read_text() == "original reusable part"
+        assert not (standard_candidate / "HookshotBuilder/tools/python").exists()
+        (standard_candidate / "HookshotBuilder/tools/python").mkdir(parents=True)
+        (standard_candidate / "HookshotBuilder/tools/python/half").write_text("unpacked by this attempt")
+        run(6, versions, standard_candidate, 0)
+        assert not (old / "half").exists() and (standard_candidate / "HookshotBuilder/tools/python/half").exists()
         print("portable setup transaction: 9 native scenarios passed; actual part reuse, source preservation, repair rollback")
 
 
