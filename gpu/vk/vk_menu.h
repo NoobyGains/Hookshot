@@ -212,6 +212,7 @@ constexpr int kAutoPreset = 6;   // (the Quality preset Auto (this PC): menu_aut
 bool preset_caps_memory();
 
 void menu_init();             // (the options from the file, once)
+const char* build_version();  // (this build's version: nx2/version.py)
 void menu_auto_for_gpu(const VkPhysicalDeviceProperties& props, ::auto_settings::Hardware hw);   // (the card chosen: Auto's profile)
 /// (hookshot) steam_deck= in the options file, a line no row writes (save keeps it): 1 on, 0 off, -1 none, the Steam Deck
 /// profile's Auto (auto_settings.h deck_mode)

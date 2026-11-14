@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define MKWVK_API_VERSION 28   /* (28: MkwVkHost.take_text, the Insert menu's text fields; 27: main's Mods page (mod, mod_shared, mods_save, MkwVkMod: 23 on main) joined with the input batch's 23-26; 26: the NFC tags, nfc_count to nfc_scan_name; 25: MkwVkHost.rumble_test; 24: HOS_KEY_SPRINT, a control past the Switch's buttons with gamepad inputs: binding and bind take them) */
+#define MKWVK_API_VERSION 29   /* (29: HOS_COUNTERS, host_counters; 28: MkwVkHost.take_text, the Insert menu's text fields; 27: main's Mods page (mod, mod_shared, mods_save, MkwVkMod: 23 on main) joined with the input batch's 23-26; 26: the NFC tags, nfc_count to nfc_scan_name; 25: MkwVkHost.rumble_test; 24: HOS_KEY_SPRINT, a control past the Switch's buttons with gamepad inputs: binding and bind take them) */
 enum { HOS_OPT_CHEAT_HEARTS = 32, HOS_OPT_CHEAT_FLIGHT, HOS_OPT_CHEAT_ACTION, HOS_OPT_CHEAT_CAMERA, HOS_OPT_CHEAT_SPEED };
 /* (hookshot) the Gameplay tab's Text size (host/oot_text_size.c): 0 the game's, 1 110%, 2 125%, 3 150%, 4 175% */
 enum { HOS_OPT_TEXT_SIZE = 10 };
@@ -297,6 +297,9 @@ typedef struct MkwVkHost {
        max, in order (characters and HOS_TEXT_KEY editing keys, repeats included; Ctrl+V and Shift+Insert paste): the count.
        host/display.c (WM_CHAR, WM_KEYDOWN) and host/posix/display_sdl.c (SDL's text input and key events) put them in */
     int (*take_text)(int focus, uint32_t *out, int max);
+    /* (version 29, hookshot) HOS_COUNTERS (gpu/vk/vk_replay.cpp counters_tick): the runtime's counters for a line, as JSON
+       members without braces ("heap_mb":...,"private_mb":...), written into out (cap bytes); their length, 0 for none */
+    int (*host_counters)(char *out, int cap);
 } MkwVkHost;
 
 /* One completed temporal-upscale sample; all zero while inactive. */

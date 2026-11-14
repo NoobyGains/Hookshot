@@ -262,6 +262,19 @@ static void host_slept_ns(int64_t out[2]) {
     out[1] = hos_slept_ns[1] + __atomic_load_n(&hos_acquire_slept_ns, __ATOMIC_RELAXED);
 }
 
+/* (hookshot) HOS_COUNTERS: the runtime's part of a counters line (MkwVkHost.host_counters), JSON members without braces:
+   the guest heap and how much of it is used, the address regions handed out, and the process's memory */
+int hos_mem_regions(void);   /* hos_mem.c */
+void hos_process_memory(uint64_t *private_bytes, uint64_t *working_set);   /* mkw_glue.c */
+static int host_counters(char *out, int cap) {
+    uint64_t priv = 0, ws = 0;
+    hos_process_memory(&priv, &ws);
+    const int n = snprintf(out, (size_t)cap, "\"heap_mb\":%.1f,\"heap_used_mb\":%.1f,\"regions\":%d,\"private_mb\":%.1f,"
+                           "\"working_set_mb\":%.1f", hos_heap_size / 1048576.0, hos_heap_used / 1048576.0, hos_mem_regions(),
+                           priv / 1048576.0, ws / 1048576.0);
+    return n > 0 && n < cap ? n : 0;
+}
+
 /* (hookshot) typed text for the Insert menu's text fields (MkwVkHost.take_text): the window's thread puts each character and
    editing key in (host/display.c WM_CHAR and WM_KEYDOWN, host/posix/display_sdl.c SDL's text input and key events), the menu
    takes them out at its frames, in order. Nothing is kept while no field has the keyboard, and the window then takes no text
@@ -318,6 +331,7 @@ static const MkwVkHost vk_host = {
     hos_wide_cover, host_mod, hos_mods_shared, hos_mods_save, hos_keyboard_counts, hos_sdl_rumble_test,
     hos_nfc_count, hos_nfc_name, hos_nfc_tap, hos_nfc_state, hos_nfc_dir, hos_nfc_scan, hos_nfc_scan_name,
     host_take_text,
+    host_counters,
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
