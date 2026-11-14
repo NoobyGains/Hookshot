@@ -70,6 +70,15 @@ def source_contract():
 
     # An exhaustive inventory: a new process exit must be classified, not silently
     # start generating unclean records. Declarations and comments are not calls.
+    # (control.c's quit and relaunch, and the windowless stop worker (windows_stop.c), end through the shared close tail:
+    # hos_close_finish marks the clean end, then the quit exits, hos_window_closed_exit exits or restarts, or the worker
+    # terminates)
+    relaunch = (ROOT / "host/hos_relaunch.c").read_text(encoding="utf-8")
+    assert "hos_crash_clean_end();" in block(relaunch, "void hos_close_finish(")
+    assert "hos_close_finish();" in block(relaunch, "void hos_window_closed_exit(")
+    assert "hos_close_finish();" in block((ROOT / "host/control.c").read_text(encoding="utf-8"), "static void game_quit(")
+    stop = (ROOT / "host/windows_stop.c").read_text(encoding="utf-8")
+    assert stop.index("hos_close_finish();") < stop.index("TerminateProcess(GetCurrentProcess(), 0);")
     expected = {
         "control.c": ["ExitProcess(0);"],
         "display.c": ["ExitProcess(1);"],
@@ -93,7 +102,8 @@ def source_contract():
             rel = path.relative_to(ROOT / "host").as_posix()
             exempt = rel == "hos_thread.c" or rel == "posix/win32_posix.c"
             if not exempt:
-                assert "hos_crash_clean_end();" in text[max(0, match.start() - 180):match.start()], rel
+                marked = "hos_close_finish();" if rel in ("control.c", "hos_relaunch.c") else "hos_crash_clean_end();"
+                assert marked in text[max(0, match.start() - 180):match.start()], rel
         if calls:
             observed[path.relative_to(ROOT / "host").as_posix()] = calls
     assert observed == expected, (observed, expected)
@@ -115,6 +125,7 @@ def build(cc, temp, glue, threads, main):
                                block(threads, "static void hos_vlog("), block(threads, "void hos_log("),
                                block(threads, "void hos_log_at("))),
         "HOS_FATAL": block(threads, "void hos_fatal("),
+        "CLOSE_FINISH": block((ROOT / "host/hos_relaunch.c").read_text(encoding="utf-8"), "void hos_close_finish("),
         "CONTROL_QUIT": block((ROOT / "host/control.c").read_text(encoding="utf-8"), "static void game_quit("),
         "WINDOW_EXIT": block((ROOT / "host/hos_relaunch.c").read_text(encoding="utf-8"), "void hos_window_closed_exit("),
         "GAME_THREAD": block(main, "static DWORD WINAPI game_thread("),
