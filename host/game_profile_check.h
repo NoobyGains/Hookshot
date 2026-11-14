@@ -14,4 +14,7 @@
 #if (GAME_HAVE_LR_GFX_CLOCK || GAME_HAVE_LR_PRESENT_POLL || GAME_LR_PRESENT_EVENT_COUNT) && !GAME_HAVE_BUILD_ID
 #error "game_profile.h recognises return addresses without saying which build of main they are in"
 #endif
+#if GAME_HAVE_CORE_CACHE && !GAME_HAVE_BUILD_ID
+#error "game_profile.h names the game's core cache (guest addresses) without saying which build of main it is in"
+#endif
 #endif

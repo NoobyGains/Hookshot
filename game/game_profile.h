@@ -51,6 +51,16 @@
 #define GAME_LR_PRESENT_EVENTS { 0x805904a0ull, 0x80590530ull }
 #define GAME_LR_PRESENT_EVENT_COUNT 2
 
+/* the game's cache of the core a thread runs on, which the virtual cores keep true for a thread of mask 0 (host/hos_thread.c);
+   one build of main's guest addresses and offsets, so nothing without GAME_HAVE_BUILD_ID */
+#define GAME_CORE_CACHE_WRAPPER_ENTRY 0x834a2e50ull
+#define GAME_CORE_CACHE_WRAPPER_TT 0xb8ull
+#define GAME_CORE_CACHE_WRAPPER_MASK 0xb0ull
+#define GAME_CORE_CACHE_TLS_KEY 0x84e9f7acull
+#define GAME_CORE_CACHE_OWNER_PTR 0x84e9f668ull
+#define GAME_CORE_CACHE_OWNER_FIELD 0x48ull
+#define GAME_HAVE_CORE_CACHE 1
+
 /* shader program keys this game's renderer treats specially; empty: none of them */
 #define GAME_UPSCALE_TAAU_KEYS "fd029a317a9a4b94"
 #define GAME_NETWORK_KEEP_KEYS "fd029a317a9a4b94,9dc98871eb7fc101"
