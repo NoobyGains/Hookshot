@@ -82,7 +82,8 @@ class LiftCleanupErrorTests(unittest.TestCase):
             self.events.append("rekey")
             return "c" * 40
 
-        self.namespace.update(run=run, write_lift_key=write_key, lift_key=rekey, lift_progress=lambda work: "lift progress")
+        self.namespace.update(run=run, write_lift_key=write_key, lift_key=rekey, lift_progress=lambda work: "lift progress",
+                              _lift_store=type("NoLiftStore", (), {"root": staticmethod(lambda: None)}))   # (HOOKSHOT_LIFT_STORE off)
 
     def seed(self, same_key=False):
         self.gen.mkdir(parents=True)
@@ -197,6 +198,49 @@ class LiftCleanupErrorTests(unittest.TestCase):
         self.assertEqual(self.events, ["lift", "rekey", "key"])   # (taken, then not kept: the comparison came after it)
         self.assertTrue(self.namespace["lifted_before"](str(self.work), "b" * 40))
         self.assertFalse(self.namespace["lifted_before"](str(self.work), "c" * 40))
+
+    def store(self, restores):
+        """HOOKSHOT_LIFT_STORE on: a store that has (restores) or has not the translation, and what it was asked and given"""
+        asked = []
+
+        class Store:
+            @staticmethod
+            def root():
+                return str(self.root / "lifts")
+
+            @staticmethod
+            def restore(store, name, work, bad=None):
+                asked.append(("restore", name, work))
+                if restores:
+                    self.gen.mkdir(parents=True, exist_ok=True)   # (the copied translation's folder)
+                return restores
+
+            @staticmethod
+            def save(store, name, work):
+                asked.append(("save", name, work))
+
+        self.namespace.update(_lift_store=Store, out=str(self.root / "out"),
+                              lift_share_key=lambda exefs, work, out, env: "s" * 40, lifted_cut_short=lambda gen: [])
+        return asked
+
+    def test_a_translation_from_the_lift_store_is_taken_instead_of_lifting(self):
+        asked = self.store(True)
+        self.exercise()
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work))])
+        self.assertEqual(self.events, ["rekey", "key"])   # (no lift: the key is taken again from what the restored folder holds)
+        self.assertIn("copied", self.output)
+
+    def test_a_lift_the_store_lacks_is_made_and_saved_for_other_folders(self):
+        asked = self.store(False)
+        self.exercise()
+        self.assertEqual(self.events, ["lift", "rekey", "key"])
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work)), ("save", "s" * 40, str(self.work))])
+
+    def test_a_lift_whose_input_changed_meanwhile_is_not_saved(self):
+        self.inputs = ["i" * 40, "j" * 40]
+        asked = self.store(False)
+        self.exercise()
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work))])
 
     def test_failed_lift_leaves_no_fresh_key(self):
         self.seed()

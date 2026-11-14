@@ -371,6 +371,7 @@ A build reads and writes tens of gigabytes. When the game folder or the build fi
 | `HOOKSHOT_LIFT_JOBS=<n>` | Processes that write the lifted C and make its edits (default the cores, at most 16, one per 2 GB free; on Windows, where they start as new processes, one per 0.75 GB free) |
 | `HOOKSHOT_ROMFS_FROM=<folder>` (or `--romfs-from`) | With `--nup`: another game folder unpacked from the same `.nup`; its game files are hard-linked into this build's (copied when the disk can't link), with its kept exefs and its damaged-texture check, instead of reading the `.nup` again. A folder from another `.nup`, or with no game files, is passed over. The files are then shared, so nothing may write into either folder's `romfs` |
 | `HOOKSHOT_KEEP_BUILD_FILES=1` | Keeps the lifted C and the objects after a build, so that the next one compiles only what changed |
+| `HOOKSHOT_LIFT_STORE=<dir>` | Translations kept for every work folder (`nx2/lift_store.py`): after a lift, its C, image, chunk boundaries and hot pieces are saved under the lift key (`make_game.py lift_share_key`, which holds no work or game folder path), and a new `--work` folder whose key matches copies them (copy-on-write clones on btrfs and XFS) instead of translating the game. Never hard links. `HOOKSHOT_LIFT_STORE_KEEP=<n>` keeps the newest n (3). Off when unset, empty or `0`; `scripts/dev_packs.py` turns it on (`~/.cache/hookshot-lifts`, `%LOCALAPPDATA%\Hookshot\lifts`) |
 | `HOOKSHOT_PROMPT_JOBS=<n>` | Processes that draw the button prompts' faces (default one a face, at most the CPU threads and one per GB free) |
 | `HOOKSHOT_FORCE_PROMPTS=1` | Regenerates button-prompt assets even when unchanged. Unset, empty, `0`, `false`, `off` and `no` (case-insensitive, surrounding spaces ignored) are off |
 | `HOOKSHOT_MINGW=<dir>`, `HOOKSHOT_MSVC=1` | The llvm-mingw to build with; the Visual Studio route instead |
@@ -495,10 +496,15 @@ python -I scripts/dev_packs.py rt   ../base-main ../rt-my-fix my-fix
   - **Prepare:** the runtime prepares again when the shader translator (`gpu/vk/{eden,sirit,compat}/`,
     `vk_shader.cpp`, `vk_bank.cpp`, `vk_state.h`: what `build.py` stamps the shader caches with, as
     `nx2/translator_files.py` names them) or the shader seed changed; `--prepare` / `--no-prepare` decide instead.
-  - **Where:** game packs share one work folder per base (`<base>/game-work`). The lift key holds that folder's
-    path, so the first game pack translates the game once and the later ones skip the lift while the translator,
-    the HLE functions and the hot list stay the same; the base's compiled objects are linked in. Build one pack at
-    a time.
+  - **Where:** game packs share one work folder per base (`<base>/game-work`). The first game pack translates the game
+    once (or copies the base's translation from the lift store, below) and the later ones skip the lift while the
+    translator, the HLE functions and the hot list stay the same (the lift key holds no folder path, only what changes
+    the lifted C); the base's compiled objects are linked in. Build one pack at a time.
+  - **Translations shared by every base:** `scripts/dev_packs.py` turns `HOOKSHOT_LIFT_STORE` on (by default
+    `~/.cache/hookshot-lifts`, `%LOCALAPPDATA%\Hookshot\lifts`): a new base, or a base's first game pack, copies the
+    translation another base or pack on this PC made from the same game, translator, hot list and chunk boundaries
+    instead of translating the game again (a minute or three), and the newest three are kept. `HOOKSHOT_LIFT_STORE=0`:
+    none.
 - **`rt`** makes a game folder to run: the base's, with `romfs` hard-linked (it is never written), the other files
   copied (the game writes its caches), and the packs' files over them. Two packs that bring the same file are
   refused (merge the branches and build one pack); a pack built on another base is refused too, so the game and
