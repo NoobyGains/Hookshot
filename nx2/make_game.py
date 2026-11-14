@@ -4,6 +4,8 @@
     python -I nx2/make_game.py --romfs <dir> --exefs <dir> --out <folder> [--work <folder>] [--jobs <n>]
     python -I nx2/make_game.py --check --nup <file.nup>       (or --exefs <dir>: is this the right game and version?)
     python -I nx2/make_game.py --update <folder>             (a folder built before, again with these tools: the game files it keeps)
+    python -I nx2/make_game.py --nup <file.nup> --out <folder> --romfs-from <folder>
+                                  (another game folder unpacked from this .nup: its game files hard-linked, not read again)
     python -I nx2/make_game.py --game <.nup or folder> --prepare   (RecompLauncher: --out defaults to ~/Games/Hookshot; no window,
                                                                     "progress <0..1> <text>" lines and an "error <text>" line on stdout,
                                                                     exit 0 when the game is built; with --check, its "check ok|bad" line)
@@ -68,6 +70,7 @@ def supported_build(bid):
     return p if p.build_id else None
 import toolchain as _toolchain
 import disk as _disk
+import lift_store as _lift_store
 # (hookshot) RX_TARGET=windows on Linux: the Windows game, with llvm-mingw's Linux release (HOOKSHOT_MINGW, or llvm-mingw
 # beside the builder), to run under Proton or copy to a Windows PC
 LINUX, CROSS = not _toolchain.windows(), _toolchain.windows() and os.name != "nt"
@@ -331,6 +334,21 @@ def save_times(work, data):
         print("the build times were not saved (%s)" % e, flush=True)
 
 
+LAST_BUILD = "last_build.json"
+
+
+def record_build(work, out, env):
+    """(nx2/dev.py build) How this build was started: its arguments, its Python, the profile and the toolchain's variables
+    (profiles.TOOLCHAIN_ENV), in <work>/last_build.json. This PC's paths: it stays in the work folder, as the build does"""
+    import profiles
+    data = {"argv": sys.argv[1:], "python": sys.executable, "root": ROOT, "work": work, "out": out,
+            "profile": profiles.profile(), "toolchain": {k: os.environ[k] for k in profiles.TOOLCHAIN_ENV if os.environ.get(k)},
+            "env": env}
+    with contextlib.suppress(OSError):
+        with open(os.path.join(work, LAST_BUILD), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, indent=1)
+
+
 def record_times(work, files, compile_seconds, total_seconds, modules=0, kind="build", phases=None):
     """This build in the record: what each module it compiled took (a module a cache already held keeps the time it took
     before), the compile's and the whole build's seconds, and where they went (phases: PhaseClock's). Returns the last
@@ -408,6 +426,46 @@ class PhaseClock:
 
 
 PHASES = PhaseClock(STARTED)
+
+# (the lift's steps in the order nx2/lift.py ends them, as PhaseClock names them, with the seconds each took on a Ryzen 5 5600 under
+# Windows (nightly-34, 2026-11-13): the weights of Translate's progress until this PC has a lift of its own in build_times.json)
+LIFT_STEPS = (("image and discovery", 47.0), ("coverage", 24.6), ("emit and write", 99.6), ("big chunks split", 17.6),
+              ("patches", 10.0), ("output size and page-mark groups", 37.5), ("runtime tables and standalone files", 11.5))
+
+
+def lift_weights(work):
+    """Each lift step's share of Translate: the seconds this PC's last whole lift took (build_times.json's phases), else
+    LIFT_STEPS's. A record missing a step is not this lift's (an older translator, a lift cut short): LIFT_STEPS then"""
+    for b in reversed(load_times(work)["builds"]):
+        phases = b.get("phases")
+        took = {} if not isinstance(phases, dict) else {
+            k[len("lift: "):]: v for k, v in phases.items() if k.startswith("lift: ") and isinstance(v, (int, float))}
+        if not took:
+            continue
+        mine = [next((v for k, v in took.items() if k.startswith(name)), None) for name, _ in LIFT_STEPS]
+        if all(v is not None and v > 0 for v in mine):
+            return [(name, float(v)) for (name, _), v in zip(LIFT_STEPS, mine)]
+        break
+    return list(LIFT_STEPS)
+
+
+def lift_progress(work, tell=None):
+    """An on_line for the lift: Translate's '@@progress' as each of its steps ends (its 'lift: <step> in <s>s' line, or the
+    discovery's), weighted by lift_weights. Before this the builders' bar sat at Translate's start for its whole 4 minutes"""
+    tell = tell or (lambda f: say("progress", "%.3f" % f))
+    weights = lift_weights(work)
+    total = sum(w for _, w in weights) or 1.0
+    done = set()
+
+    def on_line(line):
+        m = PhaseClock.LIFT_STEP.match(line)
+        step = m.group(1) if m else "image and discovery" if PhaseClock.DISCOVERY.match(line) else None
+        name = next((n for n, _ in weights if step and step.startswith(n)), None)
+        if name is None or name in done:
+            return
+        done.add(name)
+        tell(min(1.0, sum(w for n, w in weights if n in done) / total))
+    return on_line
 
 
 class Silent(Exception):
@@ -562,6 +620,47 @@ def keep_heads(out, game, stamp):
 
 
 DAMAGED_NOTE = "hookshot_damaged_files.txt"   # (in the game folder: the damaged game files the last unpack replaced)
+
+
+ROMFS_MARKS = (".hookshot_romfs_checked", HEADS, DAMAGED_NOTE)   # (what stand_in_damaged_files left in a folder, about its romfs)
+
+
+def romfs_from_build(other, out, stamp, romfs, kept, exefs):
+    """--romfs-from: the game files of another game folder this builder unpacked from the same .nup (its .hookshot_romfs stamp
+    is this one's), hard-linked into this one where the disk allows (link_or_copy), its kept exefs copied, and what its
+    damaged-texture check found carried over with them: the .nup's ~25 GB is not read and written again for each version
+    (about 3 minutes, and the disk space, on a PC's own drive). False, and nothing changed, when it is not such a folder: the
+    .nup is read as usual. The files are shared with that folder: neither the build nor the game writes into its romfs"""
+    if not other or not os.path.isdir(other):
+        return False
+    if os.path.normcase(os.path.realpath(other)) == os.path.normcase(os.path.realpath(out)):
+        return False
+    src_romfs, src_kept, src_stamp = (os.path.join(other, n) for n in ("romfs", ".hookshot_exefs", ".hookshot_romfs"))
+    if not (os.path.isdir(src_romfs) and os.path.isdir(src_kept) and os.path.isfile(src_stamp)):
+        return False
+    if read_stamp(src_stamp).strip() != stamp:
+        print("the game folder %s was unpacked from another .nup: this one is read" % other, flush=True)
+        return False
+    refuse_dump_links(src_romfs)
+    print("the game files come from %s, unpacked from this .nup before: linked, not read again" % other, flush=True)
+    with contextlib.suppress(FileNotFoundError):   # (a new romfs: what was said about the old one goes until it is copied)
+        os.remove(os.path.join(out, ".hookshot_romfs"))
+    if os.path.exists(romfs):
+        shutil.rmtree(romfs)
+    link_or_copy(src_romfs, romfs)
+    shutil.rmtree(kept, ignore_errors=True)
+    shutil.copytree(src_kept, kept)
+    shutil.copytree(kept, exefs)
+    check_supported_build(exefs)
+    for name in ROMFS_MARKS:
+        target = os.path.join(out, name)
+        if os.path.isfile(os.path.join(other, name)):
+            shutil.copyfile(os.path.join(other, name), target)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(target)
+    write_stamp(os.path.join(out, ".hookshot_romfs"), stamp + chr(10))
+    return True
 
 
 def stand_in_damaged_files(out, romfs):
@@ -1251,6 +1350,83 @@ def prune_object_cache(work):
     return kept
 
 
+# (the dev-loop proposal's A10) HOOKSHOT_OBJ_STORE=<folder>: one object cache for every work folder, so a worktree for a PR
+# compiles only what no other has compiled yet. An object is named by its source, flags and headers (build.py object_key),
+# which no work folder's path is part of; the system headers and the compiler are not part of it either, and a work folder
+# throws its own cache away when they change (drop_stale_objects): the store is split by that stamp instead
+# (system_headers.txt), a part for each toolchain. Objects go in whole (build.py cache_put); nothing here prunes the store or
+# empties it after a failed build (prune_object_cache and forget_failed_build clear the work folder's own cache only). The
+# git-ignored lists a lift reads (seed_work) come from the store too when this checkout's work folder has none. Unset:
+# <work>/objcache, as before. Hard links need the store on the work folders' drive (else each object is copied)
+OBJ_STORE = "HOOKSHOT_OBJ_STORE"
+SEEDS = ("hot_funcs.txt", "hot_order.txt", "hookshot_pieces.prof", "hookshot.res", os.path.join("image", "chunks.txt"))
+
+
+def object_cache(work):
+    """Where build.py keeps the compiled objects: the store's part for this toolchain, else <work>/objcache (no store asked
+    for, or no toolchain stamp to name its part by)"""
+    store = os.environ.get(OBJ_STORE, "")
+    if store:
+        try:
+            with open(os.path.join(work, "system_headers.txt")) as f:
+                stamp = f.read().strip()
+        except OSError:
+            stamp = ""
+        if re.fullmatch(r"[0-9a-f]{40}", stamp):
+            return os.path.join(os.path.abspath(store), "objects", stamp[:16])
+        print("%s: no toolchain stamp in the work folder (system_headers.txt): its own objcache instead" % OBJ_STORE, flush=True)
+    return os.path.join(work, "objcache")
+
+
+def adopt_objects(work, cache):
+    """A work folder's own compiled objects (<work>/objcache, built with the toolchain its stamp names) put in the store's
+    part for it, each in whole (linked or copied to a temporary, then renamed onto its key) and only where the store has
+    none: switching the store on compiles nothing again. Returns how many went in"""
+    own = os.path.join(work, "objcache")
+    if os.path.normcase(os.path.abspath(own)) == os.path.normcase(os.path.abspath(cache)) or not os.path.isdir(own):
+        return 0
+    os.makedirs(cache, exist_ok=True)
+    n = 0
+    for f in os.listdir(own):
+        dst = os.path.join(cache, f)
+        if not re.fullmatch(r"[0-9a-f]{40}\.o", f) or os.path.exists(dst):
+            continue
+        tmp = "%s.%d.tmp" % (dst, os.getpid())
+        try:
+            try:
+                os.link(os.path.join(own, f), tmp)
+            except OSError:
+                shutil.copyfile(os.path.join(own, f), tmp)
+            os.replace(tmp, dst)
+            n += 1
+        except OSError:
+            pass
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    return n
+
+
+def seed_work(work):
+    """The lists a lift reads that git does not keep (made once on the development PC: addresses and counts, no game code):
+    this checkout's work folder's, else the store's (a new worktree has none). With a store, its copy follows this checkout's"""
+    store = os.environ.get(OBJ_STORE, "")
+    seeds = os.path.join(os.path.abspath(store), "seed") if store else None
+    for name in SEEDS:
+        src, dst = os.path.join(ROOT, "work", name), os.path.join(work, name)
+        if seeds and os.path.exists(src):
+            kept = os.path.join(seeds, name)
+            if not (os.path.exists(kept) and filecmp.cmp(src, kept, shallow=False)):
+                os.makedirs(os.path.dirname(kept), exist_ok=True)
+                copy_writable(src, kept)
+        elif seeds and os.path.exists(os.path.join(seeds, name)):
+            src = os.path.join(seeds, name)
+        # (copied only when it differs: a compiler still ending from a cancelled build keeps the profile mapped, WinError 1224)
+        if os.path.exists(src) and not (os.path.exists(dst) and filecmp.cmp(src, dst, shallow=False)):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            copy_writable(src, dst)
+
+
 def clear_folder(path):
     """(issue 1354) A folder this build makes again from nothing (the game's code, exefs): gone before it is made. rmtree with
     ignore_errors left it behind whenever a file in it was held (an antivirus scan, an explorer window, a game still closing), and the
@@ -1568,14 +1744,25 @@ def link_tag(tag):
 
 def first_link(folder, any_reparse=True):
     """The first link under folder (not folder itself), or None; any_reparse: any reparse point counts. (Walked as a long
-    path: #1468)"""
-    for d, dirs, files in os.walk(long_path(folder)):
-        for name in dirs + files:
-            path = os.path.join(d, name)
-            attrs = os.lstat(path)
-            reparse = getattr(attrs, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-            if stat.S_ISLNK(attrs.st_mode) or (reparse and (any_reparse or link_tag(getattr(attrs, "st_reparse_tag", 0)))):
-                return path
+    path: #1468. Read from the folders' listings: on Windows a listing carries each entry's attributes, where an lstat of
+    each of a romfs's ~186,000 files took 22 s; a folder it cannot list is said, where os.walk passed over it and its files
+    went missing from the game folder without a word)"""
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    folders = [long_path(folder)]
+    while folders:
+        d = folders.pop()
+        try:
+            listing = os.scandir(d)
+        except OSError as e:
+            fail("Could not read the game files at %s (%s): %s" % (folder, d, e.strerror or e))
+        with listing:
+            for entry in listing:
+                attrs = entry.stat(follow_symlinks=False)
+                is_reparse = getattr(attrs, "st_file_attributes", 0) & reparse
+                if entry.is_symlink() or (is_reparse and (any_reparse or link_tag(getattr(attrs, "st_reparse_tag", 0)))):
+                    return entry.path
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.path)
     return None
 
 
@@ -1609,16 +1796,30 @@ def long_path(p):
 
 
 def link_or_copy(src, dst):
-    """the romfs by hard links where the disk allows: 26 GB not written twice"""
+    """the romfs by hard links where the disk allows: 26 GB not written twice. Each folder is made once, and a file a try before
+    this one left (a retry) is passed over by the link's own FileExistsError, not looked up first: for a romfs's ~186,000
+    files each lookup and folder check cost about what the link does"""
     src, dst = long_path(src), long_path(dst)
-    files = [os.path.join(d, f) for d, _, fs in os.walk(src) for f in fs]
-    for i, s in enumerate(files):
-        t = os.path.join(dst, os.path.relpath(s, src))
-        os.makedirs(os.path.dirname(t), exist_ok=True)
-        if not os.path.exists(t):
+    walked = [(d, fs) for d, _, fs in os.walk(src)]
+    total = max(1, sum(len(fs) for _, fs in walked))
+    i = 0
+    for d, fs in walked:
+        rel = os.path.relpath(d, src)   # (the top's own files: dst itself, not dst\. which a \\?\ long path does not tidy away)
+        folder = dst if rel == os.curdir else os.path.join(dst, rel)
+        os.makedirs(folder, exist_ok=True)
+        for name in fs:
+            s, t = os.path.join(d, name), os.path.join(folder, name)
+            if i % 500 == 0:
+                say("progress", "%.3f" % (i / total))
+            i += 1
             try:
                 os.link(s, t)
+                continue
+            except FileExistsError:
+                continue
             except OSError:
+                if os.path.exists(t):
+                    continue
                 # A retry skips existing targets, so publish the copy only after it is complete.
                 fd, staged = tempfile.mkstemp(prefix=".romfs-", dir=os.path.dirname(t))
                 try:
@@ -1632,8 +1833,6 @@ def link_or_copy(src, dst):
                             os.chmod(staged, stat.S_IWRITE)
                         os.unlink(staged)
                     raise
-        if i % 500 == 0:
-            say("progress", "%.3f" % (i / max(1, len(files))))
 
 
 def shader_census_cmd(romfs, out):
@@ -1697,6 +1896,30 @@ LIFT_KEY = ".lift_key"   # (in <work>/sa/gen: what the lifted C there was made f
 # development build at RX_HOT_OPT=O1 keeps the lifted C instead of translating the game again; tests/test_lift_cache.py checks
 # that nothing else the key covers reads them)
 COMPILE_ONLY_ENV = ("RX_HOT_OPT", "RX_PGO")
+# (the dev-loop proposal's A2) what of the environment the key hashes: the variables whose values change the lifted C. The key
+# took every A64_, OOT_ and RX_ variable, so an RX_VK_ switch left set in the shell, or RX_RELEASE, which the lift does not read,
+# translated the game again, and so did a work folder or a game folder somewhere else: OOT_WORK, OOT_EXEFS, OOT_ROMFS, OOT_DUMP and
+# A64_HOT_FUNCS are paths, and what the lift reads through them (the exefs files, the hot list, the chunks, the hot pieces) is
+# hashed by its contents. SUYU_RECOMP_ is the emitter's own (third_party/a64-kit/lift/suyu/arm64_to_c.h), and was not in the key.
+# tests/test_lift_cache.py checks that every variable the lift's sources read is one of these, a path, or in LIFT_ENV_NOT_OUTPUT
+LIFT_ENV_PREFIXES = ("A64_", "SUYU_RECOMP_")
+LIFT_ENV_NAMES = ("RX_TARGET",)   # (toolchain.py: the target the emitter and its tables are made for)
+LIFT_PATH_ENV = ("OOT_WORK", "OOT_EXEFS", "OOT_ROMFS", "OOT_DUMP", "A64_HOT_FUNCS")
+LIFT_ENV_NOT_OUTPUT = {   # (read by the lift's sources, and no change to what it writes)
+    "HOOKSHOT_LIFT_JOBS": "how many processes", "HOOKSHOT_LIFT_NO_FORK": "how they are started", "RX_JOBS": "how many processes",
+    "EMSDK": "where the compiler is", "HOOKSHOT_MINGW": "where the compiler is",
+    "A64_SITE_PROFILE": "the game's runtime (a64_rt.c), at play",
+    "HOS_NO_FASTFP": "the lifted code's runtime gate (a64_lift.py), at play",
+    "RX_VK_NAN_GUARD": "nx2/bake_ds's own run",
+    "RX_VK_NO_DRAW_PARAMS": "nx2/bake_ds's own run", "RX_VK_NO_F16": "nx2/bake_ds's own run",
+    "RX_VK_SHARED_48K": "nx2/bake_ds's own run",
+}
+
+
+def lift_reads_env(name):
+    """A variable whose value is part of the lift key (LIFT_ENV_PREFIXES, LIFT_ENV_NAMES; not a path, not the compile's)"""
+    return ((name.startswith(LIFT_ENV_PREFIXES) or name in LIFT_ENV_NAMES) and name not in LIFT_PATH_ENV
+            and name not in COMPILE_ONLY_ENV)
 
 
 LIFT_SCRIPTS = ("lift.py", "split_hot.py")   # (in nx2/: the two steps of the lift)
@@ -1766,15 +1989,36 @@ def lift_key(exefs, work, env, planning=True):
     files += [(work, os.path.join(work, "hot_funcs.txt"))]
     if planning:
         files += [(work, os.path.join(work, "image", "chunks.txt")), (work, os.path.join(work, "image", "hot_pieces.txt"))]
+    parts = {"python": sys.version, "hle": sorted(standalone.implemented()), "files": {}}
     for base, f in files:
         if os.path.isfile(f):
-            h.update(os.path.relpath(f, base).replace(os.sep, "/").encode() + bytes(1))
+            rel = os.path.relpath(f, base).replace(os.sep, "/")
+            h.update(rel.encode() + bytes(1))
             with open(f, "rb") as src:
-                h.update(hashlib.sha1(src.read(), usedforsecurity=False).digest())
-    lift_env = dict(env, **{k: v for k, v in os.environ.items() if k.startswith(("A64_", "OOT_", "RX_"))})
-    lift_env = {k: v for k, v in lift_env.items() if k not in COMPILE_ONLY_ENV}
+                digest = hashlib.sha1(src.read(), usedforsecurity=False).digest()
+            h.update(digest)
+            parts["files"][("game/" if base == exefs else "work/" if base == work else "") + rel] = digest.hex()
+    lift_env = dict(env, **os.environ)
+    lift_env = {k: v for k, v in lift_env.items() if lift_reads_env(k)}
     h.update(repr(sorted(lift_env.items())).encode())
-    return h.hexdigest()
+    parts["env"] = dict(sorted(lift_env.items()))
+    key = h.hexdigest()
+    KEY_PARTS[key] = parts
+    return key
+
+
+# (nx2/dev.py status: what a lift key was made of, so that a build which translates the game again can say why. lift_key keeps
+# the parts of each key it worked out; write_lift_key writes those of the key it stores beside it, in <work>/sa, not in gen/)
+LIFT_PARTS = "lift_key_parts.json"
+KEY_PARTS = {}
+
+
+def lift_share_key(exefs, work, out, env):
+    """(HOOKSHOT_LIFT_STORE, nx2/lift_store.py) The key a translation is kept under for every work folder: lift_key, which holds no
+    work or game folder path (OOT_WORK, OOT_EXEFS, OOT_ROMFS, OOT_DUMP and A64_HOT_FUNCS are not in it: the files are hashed by
+    their names inside those folders already, and the lifted C holds no folder path), so two work folders with the same inputs
+    have the same one. out: the game folder, as the lift's environment names it"""
+    return lift_key(exefs, work, env)
 
 
 def gen_print(gen):
@@ -1793,6 +2037,9 @@ def write_lift_key(work, key):
     gen = os.path.join(work, "sa", "gen")
     with open(os.path.join(gen, LIFT_KEY), "w") as f:
         f.write(key + "\n" + gen_print(gen) + "\n")
+    if key in KEY_PARTS:   # (for nx2/dev.py status; a key worked out elsewhere has none)
+        with open(os.path.join(work, "sa", LIFT_PARTS), "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"key": key, "parts": KEY_PARTS[key]}, f, indent=0, sort_keys=True)
 
 
 def lifted_cut_short(gen):
@@ -2149,6 +2396,9 @@ def parse_args():
     p.add_argument("--game", help="your copy: a .nup file, or a folder with romfs and exefs in it (the same as --nup, or --romfs and --exefs)")
     p.add_argument("--prepare", action="store_true", help="for RecompLauncher: no window, progress lines, --out ~/Games/Hookshot unless given")
     p.add_argument("--update", help="a game folder built before: built again from the game files it keeps (the game's update offer)")
+    p.add_argument("--romfs-from", default=os.environ.get("HOOKSHOT_ROMFS_FROM") or None, metavar="FOLDER",
+                   help="with --nup: another game folder unpacked from the same .nup, whose game files this build hard-links instead of "
+                        "reading the .nup again (HOOKSHOT_ROMFS_FROM: a launcher sets it; a builder that does not know it unpacks)")
     p.add_argument("--no-prepare-shaders", action="store_true",
                    help="leave the shaders' preparation to the game's first start (the builder's \"Prepare shaders now\" unticked)")
     p.add_argument("--log", metavar="FILE", help="also save build output to a UTF-8 file (replaces the file if it exists)")
@@ -2356,6 +2606,8 @@ def main(a=None):
             print("the game was read from this .nup before: reading it again is skipped", flush=True)
             refuse_folder_links(kept)
             shutil.copytree(kept, exefs)
+        elif romfs_from_build(a.romfs_from, out, stamp, romfs, kept, exefs):
+            shutil.rmtree(game, ignore_errors=True)
         else:
             shutil.rmtree(game, ignore_errors=True)
             with contextlib.suppress(FileNotFoundError):   # (a new unpack is checked again)
@@ -2405,22 +2657,13 @@ def main(a=None):
             os.remove(os.path.join(out, ".hookshot_romfs"))
     check_supported_build(exefs)
 
-    # (made once on the development PC: lists of addresses and counts, no game code)
-    for name in ("hot_funcs.txt", "hot_order.txt", "hookshot_pieces.prof", "hookshot.res"):
-        src = os.path.join(ROOT, "work", name)
-        dst = os.path.join(work, name)
-        # (copied only when it differs: a compiler still ending from a cancelled build keeps the profile mapped, WinError 1224)
-        if os.path.exists(src) and not (os.path.exists(dst) and filecmp.cmp(src, dst, shallow=False)):
-            copy_writable(src, dst)
+    # (made once on the development PC: lists of addresses and counts, no game code; image/chunks.txt: where the lifted code's
+    # files begin)
     os.makedirs(os.path.join(work, "image"), exist_ok=True)
-    src = os.path.join(ROOT, "work", "image", "chunks.txt")   # (where the lifted code's files begin: addresses)
-    if os.path.exists(src):
-        copy_writable(src, os.path.join(work, "image", "chunks.txt"))
-    env = {"OOT_WORK": work, "OOT_EXEFS": exefs, "OOT_ROMFS": romfs, "OOT_DUMP": out, "RX_RELEASE": "1", "A64_HOT_CHUNK": "1"}
-    if os.path.exists(os.path.join(work, "hot_funcs.txt")):
-        env["A64_HOT_FUNCS"] = os.path.join(work, "hot_funcs.txt")
-    if os.path.exists(os.path.join(work, "hookshot_pieces.prof")) and profile_readable(os.path.join(work, "hookshot_pieces.prof")):
-        env["RX_PGO"] = os.path.join(work, "hookshot_pieces.prof")
+    seed_work(work)
+    import profiles   # (nx2/profiles.py: the environment in one place, for nx2/dev.py's builds too)
+    env = profiles.build_env(work, exefs, romfs, out, profile_readable, profiles.profile())
+    record_build(work, out, env)
 
     say("stage", "lift", "Translating the game to PC code")
     # (the same game, tools and settings as the lift before: its C is what this lift would write, and nothing recompiles from it. A
@@ -2461,22 +2704,36 @@ def main(a=None):
                             except OSError as e:
                                 fail("Could not remove earlier translated file %s: %s. The new translation has not started." %
                                      (os.path.join(gen_dir, f), e))
-                inputs = lift_key(exefs, work, env, planning=False)   # (what the lift reads and does not write, as it starts)
-                run(PY + ["nx2/lift.py", "--standalone", "--write", "--exefs", exefs, "--work", work], env)
-                if os.path.isfile(os.path.join(work, "sa", "gen", "code_hot.c")):
-                    run(PY + ["nx2/split_hot.py", os.path.join(work, "sa", "gen")], env)   # (eight files side by side: ~6 minutes, not 79)
-                # (the lift writes inputs of the next one: split_hot's kept pieces, image/hot_pieces.txt, which the key hashes. Its key is
-                # taken again now, from what the next build reads: taken before, in a fresh work folder (no hot_pieces.txt yet) it never
-                # matched the next build's, which translated the game again for nothing, ~5 minutes on Windows, and a player's first
-                # update after a new install did not keep the translation). Only when nothing else it reads changed while it ran: a
-                # translator file edited during the lift would otherwise stamp C made from the old one with the new one's key, and the
-                # next build would skip a lift it needs. Then the key from before stays, and the next build translates again. The key is
-                # taken before that comparison: a file edited between the two is caught by it, and one edited after it is in no key that is
-                # kept (SimonKimDev, #2686)
-                after = lift_key(exefs, work, env)
-                if lift_key(exefs, work, env, planning=False) == inputs:
-                    key = after
-                write_lift_key(work, key)
+                # (HOOKSHOT_LIFT_STORE: the lift another work folder made from the same inputs, nx2/lift_store.py. Its share key is
+                # taken before the lift, from what this one starts from, as that folder's was: the lift key holds no folder path (it
+                # hashes only what changes the lifted C), so it is the same in every work folder. The restored folder gets that lift's
+                # chunk boundaries and hot pieces too, so its key is taken again after it)
+                lifts = _lift_store.root()
+                share = lift_share_key(exefs, work, out, env) if lifts else None
+                if share and _lift_store.restore(lifts, share, work, bad=lambda: lifted_cut_short(gen_dir)):
+                    print("the game was translated with these tools in another work folder: its translation is copied (%s)" %
+                          os.path.join(lifts, share), flush=True)
+                    key = lift_key(exefs, work, env)
+                    write_lift_key(work, key)
+                else:
+                    inputs = lift_key(exefs, work, env, planning=False)   # (what the lift reads and does not write, as it starts)
+                    run(PY + ["nx2/lift.py", "--standalone", "--write", "--exefs", exefs, "--work", work], env, lift_progress(work))
+                    if os.path.isfile(os.path.join(work, "sa", "gen", "code_hot.c")):
+                        run(PY + ["nx2/split_hot.py", os.path.join(work, "sa", "gen")], env)   # (eight files side by side: ~6 minutes, not 79)
+                    # (the lift writes inputs of the next one: split_hot's kept pieces, image/hot_pieces.txt, which the key hashes. Its key is
+                    # taken again now, from what the next build reads: taken before, in a fresh work folder (no hot_pieces.txt yet) it never
+                    # matched the next build's, which translated the game again for nothing, ~5 minutes on Windows, and a player's first
+                    # update after a new install did not keep the translation). Only when nothing else it reads changed while it ran: a
+                    # translator file edited during the lift would otherwise stamp C made from the old one with the new one's key, and the
+                    # next build would skip a lift it needs. Then the key from before stays, and the next build translates again. The key is
+                    # taken before that comparison: a file edited between the two is caught by it, and one edited after it is in no key that is
+                    # kept (SimonKimDev, #2686)
+                    after = lift_key(exefs, work, env)
+                    if lift_key(exefs, work, env, planning=False) == inputs:
+                        key = after
+                        if share and not lifted_cut_short(gen_dir):   # (for other work folders: nx2/lift_store.py)
+                            _lift_store.save(lifts, share, work)
+                    write_lift_key(work, key)
             cut = lifted_cut_short(gen_dir)
             if not cut:
                 break
@@ -2547,8 +2804,15 @@ def main(a=None):
         if m:
             failed.append(m.group(1))
         compiled(line)
+    # (the compiled objects' folder, build.py's alone: the lift's environment, and so its key, stays as it was)
+    build_env = dict(env, HOOKSHOT_OBJ_CACHE=object_cache(work))
+    if os.environ.get(OBJ_STORE):
+        adopted = adopt_objects(work, build_env["HOOKSHOT_OBJ_CACHE"])
+        print("compiled objects: %s (%s, shared by every work folder%s)" % (
+            build_env["HOOKSHOT_OBJ_CACHE"], OBJ_STORE, "; %d of this work folder's own put in" % adopted if adopted else ""),
+            flush=True)
     try:
-        if run(PY + ["nx2/build.py", "--standalone", "--jobs", str(a.jobs)] + kept_lift, env, compile_line,
+        if run(PY + ["nx2/build.py", "--standalone", "--jobs", str(a.jobs)] + kept_lift, build_env, compile_line,
                allow=(KEPT_STALE,) if kept_lift else ()) == KEPT_STALE:
             # (the translation kept from the last build no longer fits: an object of it gone, other flags or headers. Nothing was
             # compiled: the game is translated, then compiled, as when nothing was kept)
@@ -2558,7 +2822,7 @@ def main(a=None):
             say("stage", "compile", "Compiling")
             run_files.clear()
             done["n"] = 0.0
-            run(PY + ["nx2/build.py", "--standalone", "--jobs", str(a.jobs)], env, compile_line)
+            run(PY + ["nx2/build.py", "--standalone", "--jobs", str(a.jobs)], build_env, compile_line)
     except SystemExit:
         forget_failed_build(work, bool(linking), failed)
         raise
@@ -2638,8 +2902,10 @@ def main(a=None):
     if importlib.util.find_spec("fontTools") is None:
         shutil.rmtree(prompts, ignore_errors=True)
         print("the button prompts of other controllers were not made (no fontTools): the game shows its own", flush=True)
-    elif run(PY + [os.path.join(HERE, "prompt_assets.py"), "--romfs", romfs, "--out", prompts] +
-             ([] if launcher else ["--incremental"]), check=False, output=sys.stderr):
+    # (kept when nothing they are made from changed, in a packaged builder too: the stamp has the builder's release, so the
+    # first build after a builder update draws them again)
+    elif run(PY + [os.path.join(HERE, "prompt_assets.py"), "--romfs", romfs, "--out", prompts, "--incremental"],
+             check=False, output=sys.stderr):
         print("the button prompts of other controllers were not made: the game shows its own", flush=True)
         shutil.rmtree(prompts, ignore_errors=True)
     icon = os.path.join(ROOT, "assets", "hookshot.png")
@@ -2686,9 +2952,10 @@ def main(a=None):
             lift_kept = keep_translation(work, key)
             for sub in ("probe",) if lift_kept is not None else ("sa", "probe"):
                 shutil.rmtree(os.path.join(work, sub), ignore_errors=True)
-            print("the build files in %s were deleted but this build's compiled objects (%d MB)%s, so that an update compiles only "
+            print("the build files in %s were deleted but this build's compiled objects (%s)%s, so that an update compiles only "
                   "what changed (HOOKSHOT_KEEP_BUILD_FILES=1 keeps all)" % (
-                      work, kept >> 20, "" if lift_kept is None else " and the translation's other files (%d MB)" % (lift_kept >> 20)),
+                      work, "in the shared store, %s" % OBJ_STORE if os.environ.get(OBJ_STORE) else "%d MB" % (kept >> 20),
+                      "" if lift_kept is None else " and the translation's other files (%d MB)" % (lift_kept >> 20)),
                   flush=True)
     total_seconds = time.time() - STARTED
     PHASES.enter(None)

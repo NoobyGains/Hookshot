@@ -41,6 +41,7 @@ def fixture(source):
 #include <stdarg.h>
 static struct { wchar_t root[MAX_PATH]; int portable; } g_home;
 static int g_home_ok=1;
+[[maybe_unused]] static const wchar_t *g_staged;   // (fail()'s restore: not part of this fixture)
 static wchar_t last_error[2048];
 static int moves, markers, receipts, starts;
 static jmp_buf failed;

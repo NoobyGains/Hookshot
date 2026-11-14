@@ -5,8 +5,10 @@ An alternate --build-script permits the same regression to exercise an older pro
 import argparse
 import ast
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -27,8 +29,12 @@ def production_code(path):
     # this fixture's tree, it adds none)
     names = {"tree_headers", "vk_sources", "flag_text", "object_key", "streamline_sdk_path", "opennr_jobs",
              "zstd_jobs"}
-    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    assert {n.name for n in functions} == names
+    # (renderer_deps and its helpers and globals: the back end's files keyed by their depfile's headers; an older build.py has none)
+    later = {"renderer_deps", "depfile_paths", "depfile_of"}
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names | later]
+    assert names <= {n.name for n in functions}
+    functions = [n for n in tree.body if isinstance(n, ast.Assign) and any(
+        isinstance(t, ast.Name) and t.id in ("HEADER_EXTS", "_HEADER_DIGESTS", "DEPFILE_JOBS") for t in n.targets)] + functions
     main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
     # Execute the real branch that hashes the translator, chooses per-source flags/deps and appends Vulkan jobs.
     branches = [n for n in ast.walk(main) if isinstance(n, ast.If) and any(
@@ -100,10 +106,17 @@ class ShaderStampCacheTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(text.encode())
         self.code = production_code(BUILD_SCRIPT)
+        # (the stamp's own module beside the build script, nx2/translator_files.py: the branch calls it for HOOKSHOT_SHADER_STAMP)
+        stamp_module = BUILD_SCRIPT.parent / "translator_files.py"
+        self.translator_files = None
+        if stamp_module.exists():
+            spec = importlib.util.spec_from_file_location("translator_files_under_test", stamp_module)
+            self.translator_files = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.translator_files)
 
     def jobs(self, linux, version="fixture", release=False, ngx="", mingw="llvm-mingw", fsr=False):
         namespace = {
-            "os": os, "hashlib": hashlib,
+            "os": os, "re": re, "hashlib": hashlib,
             "GPU": str(self.root / "gpu"), "POSIX": str(self.root / "host/posix"), "HOST": str(self.root / "host"),
             "LINUX": linux, "CPU": ["-march=x86-64"],
             "kit": SimpleNamespace(ROOT=str(self.root), HERE=str(self.root / "nx2")),
@@ -124,6 +137,7 @@ class ShaderStampCacheTests(unittest.TestCase):
             "NGX_SDK": ngx,   # ("": no NVIDIA NGX SDK, vk_dlss.cpp built without DLSS, as by default)
             "NGX_MSVC_RT": "vk_ngx_msvc_rt.cpp",
             "FSR": fsr,   # (HOOKSHOT_FSR=1: vk_fsr4.cpp built with AMD FSR 4)
+            "translator_files": self.translator_files,
         }
         with mock.patch.dict(os.environ, {"RX_RELEASE": "1"} if release else {}, clear=True), warnings.catch_warnings():
             # The production key/header helpers use short-lived open(...).read() expressions.

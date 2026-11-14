@@ -8,6 +8,7 @@ import contextlib
 import errno
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -26,13 +27,16 @@ def production():
     assert {node.name for node in definitions} == helpers
     key = next(node for node in tree.body if isinstance(node, ast.Assign) and
                any(isinstance(target, ast.Name) and target.id == "LIFT_KEY" for target in node.targets))
+    # (write_lift_key also writes the parts of a key lift_key worked out, for nx2/dev.py status: KEY_PARTS, LIFT_PARTS)
+    parts = [node for node in tree.body if isinstance(node, ast.Assign) and
+             any(isinstance(target, ast.Name) and target.id in ("KEY_PARTS", "LIFT_PARTS") for target in node.targets)]
     main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     branches = [node for node in ast.walk(main) if isinstance(node, ast.If) and isinstance(node.test, ast.Call) and
                 isinstance(node.test.func, ast.Name) and node.test.func.id == "lifted_before"]
     assert len(branches) == 1
     # (PREPARE: the module global say() reads since --prepare for RecompLauncher; off, as make_game starts)
-    namespace = dict(os=os, sys=sys, hashlib=hashlib, PREPARE=False)
-    exec(compile(ast.Module(body=[key, *definitions], type_ignores=[]), str(SOURCE), "exec"), namespace)
+    namespace = dict(os=os, sys=sys, hashlib=hashlib, json=json, PREPARE=False)
+    exec(compile(ast.Module(body=[key, *parts, *definitions], type_ignores=[]), str(SOURCE), "exec"), namespace)
     return namespace, compile(ast.Module(body=branches, type_ignores=[]), str(SOURCE), "exec")
 
 
@@ -57,7 +61,8 @@ class LiftCleanupErrorTests(unittest.TestCase):
             self.events.append("key")
             self.actual_write(work, key)
 
-        def run(command, environment):
+        def run(command, environment, on_line=None):
+            self.assertEqual(on_line, "lift progress")   # (Translate's progress, lift_progress: make_game's own, not this branch's)
             self.assertEqual(command, ["authored-python", "nx2/lift.py", "--standalone", "--write", "--exefs",
                                        str(self.root / "exefs"), "--work", str(self.work)])
             self.assertEqual(environment, {})
@@ -77,7 +82,8 @@ class LiftCleanupErrorTests(unittest.TestCase):
             self.events.append("rekey")
             return "c" * 40
 
-        self.namespace.update(run=run, write_lift_key=write_key, lift_key=rekey)
+        self.namespace.update(run=run, write_lift_key=write_key, lift_key=rekey, lift_progress=lambda work: "lift progress",
+                              _lift_store=type("NoLiftStore", (), {"root": staticmethod(lambda: None)}))   # (HOOKSHOT_LIFT_STORE off)
 
     def seed(self, same_key=False):
         self.gen.mkdir(parents=True)
@@ -143,11 +149,11 @@ class LiftCleanupErrorTests(unittest.TestCase):
             path.write_bytes(data)
         child = self.namespace["run"]
 
-        def run(command, environment):
+        def run(command, environment, on_line=None):
             self.assertFalse((self.gen / "code_obsolete.c").exists())
             self.assertFalse((self.gen / "code_obsolete.c.whole").exists())
             self.assertFalse(self.key.exists())
-            child(command, environment)
+            child(command, environment, on_line)
 
         self.namespace["run"] = run
         self.exercise()
@@ -193,10 +199,53 @@ class LiftCleanupErrorTests(unittest.TestCase):
         self.assertTrue(self.namespace["lifted_before"](str(self.work), "b" * 40))
         self.assertFalse(self.namespace["lifted_before"](str(self.work), "c" * 40))
 
+    def store(self, restores):
+        """HOOKSHOT_LIFT_STORE on: a store that has (restores) or has not the translation, and what it was asked and given"""
+        asked = []
+
+        class Store:
+            @staticmethod
+            def root():
+                return str(self.root / "lifts")
+
+            @staticmethod
+            def restore(store, name, work, bad=None):
+                asked.append(("restore", name, work))
+                if restores:
+                    self.gen.mkdir(parents=True, exist_ok=True)   # (the copied translation's folder)
+                return restores
+
+            @staticmethod
+            def save(store, name, work):
+                asked.append(("save", name, work))
+
+        self.namespace.update(_lift_store=Store, out=str(self.root / "out"),
+                              lift_share_key=lambda exefs, work, out, env: "s" * 40, lifted_cut_short=lambda gen: [])
+        return asked
+
+    def test_a_translation_from_the_lift_store_is_taken_instead_of_lifting(self):
+        asked = self.store(True)
+        self.exercise()
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work))])
+        self.assertEqual(self.events, ["rekey", "key"])   # (no lift: the key is taken again from what the restored folder holds)
+        self.assertIn("copied", self.output)
+
+    def test_a_lift_the_store_lacks_is_made_and_saved_for_other_folders(self):
+        asked = self.store(False)
+        self.exercise()
+        self.assertEqual(self.events, ["lift", "rekey", "key"])
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work)), ("save", "s" * 40, str(self.work))])
+
+    def test_a_lift_whose_input_changed_meanwhile_is_not_saved(self):
+        self.inputs = ["i" * 40, "j" * 40]
+        asked = self.store(False)
+        self.exercise()
+        self.assertEqual(asked, [("restore", "s" * 40, str(self.work))])
+
     def test_failed_lift_leaves_no_fresh_key(self):
         self.seed()
 
-        def stopped(command, environment):
+        def stopped(command, environment, on_line=None):
             self.events.append("lift")
             raise SystemExit(37)
 

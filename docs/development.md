@@ -159,7 +159,11 @@ The running game reads its switches from the environment or from `hookshot_env.t
 already set when the game starts keeps its value and the file's line for it is left out (the log says so). A switch
 that stands in for a menu row lasts for its run; the options file keeps the player's value (`env_override` in
 `gpu/vk/vk_menu.cpp`). Switches the shader translation reads are part of the program cache's stamp
-(`disk_stamp` in `gpu/vk/vk_shader.cpp`; `tests/test_program_stamp_knobs.py` checks the translator's). The build reads its own from the
+(`disk_stamp` in `gpu/vk/vk_shader.cpp`; `tests/test_program_stamp_knobs.py` checks the translator's). Its other part is the
+translator's own sources, as `nx2/translator_files.py` names them (`gpu/vk/{eden,sirit,compat}/`, `vk_shader.cpp`,
+`vk_bank.cpp`, `vk_state.h`; not `vk_api.h`, which the translator reads nothing from): any change to one of them, a comment
+included, has every player translate every program again at their next start, so what the translator does not read belongs
+elsewhere. The build reads its own from the
 environment. The README has the ones players are asked to try (`RX_VK_ASTC_RGBA8`, `RX_VK_LOW_SPEC`,
 `RX_VK_MOVIE_UPSCALE`, `RX_VK_SKIP_CODE`, `HOS_OOT_CHEATS`). There are several hundred more, most of them one-off
 experiments: `grep -rnE '(getenv|env_on)\("' host gpu/vk` lists them, and the comment where each is read says what it
@@ -531,7 +535,9 @@ A build reads and writes tens of gigabytes. When the game folder or the build fi
 |---|---|
 | `HOOKSHOT_JOBS=<n>` (or `--jobs`) | Compilers at once (default one per CPU thread, each started when the free memory holds it; `HOOKSHOT_MEM_GATE=0` turns that check off) |
 | `HOOKSHOT_LIFT_JOBS=<n>` | Processes that write the lifted C and make its edits (default the cores, at most 16, one per 2 GB free; on Windows, where they start as new processes, one per 0.75 GB free) |
+| `HOOKSHOT_ROMFS_FROM=<folder>` (or `--romfs-from`) | With `--nup`: another game folder unpacked from the same `.nup`; its game files are hard-linked into this build's (copied when the disk can't link), with its kept exefs and its damaged-texture check, instead of reading the `.nup` again. A folder from another `.nup`, or with no game files, is passed over. The files are then shared, so nothing may write into either folder's `romfs` |
 | `HOOKSHOT_KEEP_BUILD_FILES=1` | Keeps the lifted C and the objects after a build, so that the next one compiles only what changed |
+| `HOOKSHOT_LIFT_STORE=<dir>` | Translations kept for every work folder (`nx2/lift_store.py`): after a lift, its C, image, chunk boundaries and hot pieces are saved under the lift key (`make_game.py lift_share_key`, which holds no work or game folder path), and a new `--work` folder whose key matches copies them (copy-on-write clones on btrfs and XFS) instead of translating the game. Never hard links. `HOOKSHOT_LIFT_STORE_KEEP=<n>` keeps the newest n (3). Off when unset, empty or `0`; `scripts/dev_packs.py` turns it on (`~/.cache/hookshot-lifts`, `%LOCALAPPDATA%\Hookshot\lifts`) |
 | `HOOKSHOT_PROMPT_JOBS=<n>` | Processes that draw the button prompts' faces (default one a face, at most the CPU threads and one per GB free) |
 | `HOOKSHOT_FORCE_PROMPTS=1` | Regenerates button-prompt assets even when unchanged. Unset, empty, `0`, `false`, `off` and `no` (case-insensitive, surrounding spaces ignored) are off |
 | `HOOKSHOT_MINGW=<dir>`, `HOOKSHOT_MSVC=1` | The llvm-mingw to build with; the Visual Studio route instead |
@@ -540,19 +546,20 @@ A build reads and writes tens of gigabytes. When the game folder or the build fi
 | `RX_RELEASE=1` | A release build (`make_game.py` sets it): no console window, the shaders prepared before the title |
 | `RX_PGO=gen` or `RX_PGO=<file>` | The hot code counting its branches for a profile, or built with one (`make_game.py` passes the shipped profile) |
 | `RX_HOT_OPT=<level>` | The hot pieces' optimisation level (default `O2`); `O1` for [a faster build for development](#a-faster-build-for-development) |
+| `HOOKSHOT_SPLIT_GIANTS=<KB>` | Compiles each lifted function of 256 KB of C or more as pieces of about `<KB>` (8 is the measured best) cut at its labels, with a dispatch loop under its own name (`nx2/split_giants.py`). Measured on a Ryzen 5 5600, 16 GB: the 15 giant-function chunks compile 2.6x faster one at a time (their largest compile's peak memory 2,263 -> 586 MB; a single 2-6 MB function's peak falls to about a fifth), and a whole first build's compile (`--jobs 4`) takes ~21% less time, with ~6% less summed compiler memory. The lifted files are not changed (`build.py` compiles a copy). On by default at 8; `0` turns it off |
 | `RX_MARCH=<level>` | The CPU level to build for (default this PC's: `x86-64-v3`, else `x86-64-v2`, else `x86-64`) |
 | `RX_VK_ONLY=1` | Only the Vulkan back end, with no lift |
 | `OOT_WORK`, `OOT_DUMP`, `OOT_EXEFS`, `OOT_ROMFS` | The work folder and the dump's folders, over `work/dump.txt` |
 
-Source-checkout builds keep the button prompts when their source, fonts, game assets, button tables, image overrides,
+Builds keep the button prompts when their source, fonts, game assets, button tables, image overrides,
 Python, package/library versions and generation options still match, and every generated file still has its recorded
 size and content hash. The inputs are checked before and after generation; changed or unreadable inputs leave no reusable
-stamp. The log says `prompts: unchanged, kept` or why it regenerated. Packaged builders (the finish stage's launcher
-path) still regenerate every time; `RX_RELEASE` does not distinguish them from source builds. Generation uses a fresh
-directory and publishes only a complete set. A failed generator still removes the prompts, so the game shows its own
+stamp. The log says `prompts: unchanged, kept` or why it regenerated. Packaged builders keep them too: the stamp has the builder's release, so the first build after a builder update draws
+them again whatever changed in it. `HOOKSHOT_FORCE_PROMPTS=1` draws them in any build.
+Generation uses a fresh directory and publishes only a complete set. A failed generator still removes the prompts, so the game shows its own
 icons, as before. An interrupted builder can leave the old set without a stamp; the next build regenerates it.
-The files the game derives at run time are still cleared by every build, including a cache hit; they are not part of
-the stamp. If those files cannot be cleared, the build regenerates rather than trusting them.
+The files the game derives at run time (`host/prompts.c`) are kept with them: the stamp covers `host/prompts.c`, so they
+were made by the same code, and a game running from the folder keeps its files.
 Before checking the cache, builds sweep `.prompts-*` staging directories without following links or Windows reparse
 points. POSIX uses checked directory descriptors and owner locks, with a 24-hour grace period for unmarked legacy
 directories; it skips cleanup if descriptor-safe removal is unavailable. Windows uses only the 24-hour age rule,
@@ -653,12 +660,17 @@ python -I scripts/dev_packs.py rt   ../base-main ../rt-my-fix my-fix
     (`base` records them) that the change's build no longer makes is removed from the runtime; saves, settings and
     caches are never touched, and an adopted base records none.
   - **Prepare:** the runtime prepares again when the shader translator (`gpu/vk/{eden,sirit,compat}/`,
-    `vk_shader.cpp`, `vk_bank.cpp`, `vk_state.h`, `vk_api.h`: what `build.py` stamps the shader caches with) or the
-    shader seed changed; `--prepare` / `--no-prepare` decide instead.
-  - **Where:** game packs share one work folder per base (`<base>/game-work`). The lift key holds that folder's
-    path, so the first game pack translates the game once and the later ones skip the lift while the translator,
-    the HLE functions and the hot list stay the same; the base's compiled objects are linked in. Build one pack at
-    a time.
+    `vk_shader.cpp`, `vk_bank.cpp`, `vk_state.h`: what `build.py` stamps the shader caches with, as
+    `nx2/translator_files.py` names them) or the shader seed changed; `--prepare` / `--no-prepare` decide instead.
+  - **Where:** game packs share one work folder per base (`<base>/game-work`). The first game pack translates the game
+    once (or copies the base's translation from the lift store, below) and the later ones skip the lift while the
+    translator, the HLE functions and the hot list stay the same (the lift key holds no folder path, only what changes
+    the lifted C); the base's compiled objects are linked in. Build one pack at a time.
+  - **Translations shared by every base:** `scripts/dev_packs.py` turns `HOOKSHOT_LIFT_STORE` on (by default
+    `~/.cache/hookshot-lifts`, `%LOCALAPPDATA%\Hookshot\lifts`): a new base, or a base's first game pack, copies the
+    translation another base or pack on this PC made from the same game, translator, hot list and chunk boundaries
+    instead of translating the game again (a minute or three), and the newest three are kept. `HOOKSHOT_LIFT_STORE=0`:
+    none.
 - **`rt`** makes a game folder to run: the base's, with `romfs` hard-linked (it is never written), the other files
   copied (the game writes its caches), and the packs' files over them. Two packs that bring the same file are
   refused (merge the branches and build one pack); a pack built on another base is refused too, so the game and
