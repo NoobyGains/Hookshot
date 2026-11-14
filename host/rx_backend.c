@@ -218,6 +218,11 @@ static float host_wide_menus(uint32_t keep_mask) {   /* (MkwVkHost.wide_menus) *
     static int looked;
     if (!looked) looked = 1, forced = getenv("HOS_WIDE_KEEP");
     hos_wide_keep_mask = forced ? (uint32_t)strtoul(forced, NULL, 16) : keep_mask;
+    extern volatile float hos_wide_ratio;   /* (narrower than 16:9: the menus fit its width whatever the Ultrawide menus row says,
+                                               never stretched up and down; the row is about wider screens) */
+    if (!forced && hos_wide_ratio > 0.0f && hos_wide_ratio < 16.0f / 9.0f * 0.999f) hos_wide_keep_mask &= ~2u;
+    void hos_wide_ui_tick(void);   /* (hos_wide_ui.c: the HUD's layout for the picture's shape, each present) */
+    hos_wide_ui_tick();
     return hos_wide_margin;
 }
 float hos_wide_cover(void);   /* hos_main.c */
@@ -260,6 +265,19 @@ static void host_fps_timing(int on) { __atomic_store_n(&hos_fps_timing, on != 0,
 static void host_slept_ns(int64_t out[2]) {
     out[0] = __atomic_load_n(&hos_poll_slept_ns, __ATOMIC_RELAXED);
     out[1] = hos_slept_ns[1] + __atomic_load_n(&hos_acquire_slept_ns, __ATOMIC_RELAXED);
+}
+
+/* (hookshot) HOS_COUNTERS: the runtime's part of a counters line (MkwVkHost.host_counters), JSON members without braces:
+   the guest heap and how much of it is used, the address regions handed out, and the process's memory */
+int hos_mem_regions(void);   /* hos_mem.c */
+void hos_process_memory(uint64_t *private_bytes, uint64_t *working_set);   /* mkw_glue.c */
+static int host_counters(char *out, int cap) {
+    uint64_t priv = 0, ws = 0;
+    hos_process_memory(&priv, &ws);
+    const int n = snprintf(out, (size_t)cap, "\"heap_mb\":%.1f,\"heap_used_mb\":%.1f,\"regions\":%d,\"private_mb\":%.1f,"
+                           "\"working_set_mb\":%.1f", hos_heap_size / 1048576.0, hos_heap_used / 1048576.0, hos_mem_regions(),
+                           priv / 1048576.0, ws / 1048576.0);
+    return n > 0 && n < cap ? n : 0;
 }
 
 /* (hookshot) typed text for the Insert menu's text fields (MkwVkHost.take_text): the window's thread puts each character and
@@ -318,6 +336,7 @@ static const MkwVkHost vk_host = {
     hos_wide_cover, host_mod, hos_mods_shared, hos_mods_save, hos_keyboard_counts, hos_sdl_rumble_test,
     hos_nfc_count, hos_nfc_name, hos_nfc_tap, hos_nfc_state, hos_nfc_dir, hos_nfc_scan, hos_nfc_scan_name,
     host_take_text,
+    host_counters,
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

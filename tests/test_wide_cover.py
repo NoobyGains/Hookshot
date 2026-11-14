@@ -45,7 +45,7 @@ static void *hos_guest_range(uint64_t a, uint64_t n) {
 }
 typedef struct { uint64_t x[32]; float vreg[32][4]; } Ctx;
 static uint64_t recomp_load64(Ctx *c, uint64_t a) { uint64_t v; (void)c; memcpy(&v, hos_guest_range(a, 8), 8); return v; }
-volatile float hos_wide_squeeze;
+volatile float hos_wide_squeeze, hos_ui_qx, hos_ui_qy;
 volatile uint32_t hos_wide_keep_mask = 0xf;
 int hos_wide_window = 0;   /* (Aspect ratio Window off: the patches' fixed path, host/hos_wide.c) */
 float hos_wide_aspect(void) { return 0.0f; }

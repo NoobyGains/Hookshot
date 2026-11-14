@@ -296,6 +296,8 @@ static void display_start_failed(const char *operation) {
     const DWORD error = GetLastError();
     hos_log("display: %s failed (error %lu)", operation, (unsigned long)error);
     hos_log_flush();
+    void hos_crash_clean_end(void);   /* (a start that could not open its window is not a crash: as host/display.c's) */
+    hos_crash_clean_end();
     ExitProcess(1);
 }
 
@@ -331,6 +333,8 @@ void hos_display_loop(void) {
         hos_log("display: SDL_CreateWindow: %s: no window", hos_sdl_error());
         fprintf(stderr, "display: SDL_CreateWindow: %s: no window\n", hos_sdl_error());
         hos_log_flush();
+        void hos_crash_clean_end(void);
+        hos_crash_clean_end();
         ExitProcess(1);
     }
     vk_window.window = window;

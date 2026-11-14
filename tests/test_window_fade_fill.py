@@ -26,7 +26,7 @@ typedef struct { uint64_t x[32]; uint8_t vreg[32][16]; } Ctx;
 static uint8_t memory[8192];
 int hos_wide_window;
 volatile uint32_t hos_wide_keep_mask;
-volatile float hos_wide_squeeze;
+volatile float hos_wide_squeeze, hos_ui_qx, hos_ui_qy;   /* (hos_ui_qx/qy: host/hos_wide_ui.c's, 0 here: the squeeze alone) */
 volatile uint64_t hos_wide_cover_screen;   /* (the HUD site notes the loading cover's screen) */
 static float aspect;
 float hos_wide_aspect(void) { return aspect; }

@@ -82,6 +82,75 @@ that reads the tag (Longshot's does) shows info and above unless its level picke
 shows the line with it. Per-item lines a player can't act on (one per program or pipeline, a decoder's details) are debug or
 trace; `HOS_TRACE`'s calls are trace. `tests/test_log_levels.py` checks the tags.
 
+### Stopping a windowless game
+
+`HOS_HEADLESS=1` draws offscreen. **Quitting is not saving:** neither the control command nor a normal window close
+asks the guest game to save, waits for its pending save writes, or proves that a save is complete. Save from the game
+first and wait for it to finish. Do not use a process exit or a `quitting:true` reply as a save receipt.
+
+On Windows, prefer the opt-in [control bridge](control.md). For a game started with `HOS_CONTROL=longshot-owned`,
+run `python -I scripts/longshot_ctl.py --sock longshot-owned quit`. The reply acknowledges the request, not the
+process's exit. The owner must wait for that particular process to end; a client timeout is not permission to report
+a successful stop or retry against another process.
+
+After the offscreen renderer has started, a windowless Windows game also installs a console handler and a hidden
+top-level window. The window is never shown or activated, receives no gameplay input, and is not the render surface.
+Installation is after renderer startup because creating/freeing its preparation console resets console handlers.
+During startup, use the control bridge; console/window stop support is not ready yet. Failure to start this
+best-effort helper leaves the game running and logs `stop: windowless stop route unavailable; use the control bridge`.
+
+| Route | What it does |
+|---|---|
+| Control `quit` | Flushes its reply, closes the bridge, runs the renderer close hooks and shared log tail, then calls `ExitProcess(0)`. It has no forced deadline and never honours a pending menu restart or claims a window closed. |
+| Ctrl+C or Ctrl+Break in the game's attached console | Requests close once on a separate host worker, with **no forced deadline**. Repeats do not repeat the work. It creates/attaches no console. The launching terminal, debugger and console input mode can affect delivery; a detached process may have no console. |
+| Close the console | Requests the same work and arms a **four-second deadline**. The handler waits only for the shared remaining time instead of returning immediately (which lets Windows terminate the process). Windows can end it sooner. |
+| `taskkill /PID <owned-game-pid>` without `/F` | The hidden top-level window handles a delivered `WM_CLOSE`, with **no forced deadline**. This is separate from console control events. Actual `taskkill` delivery still needs Windows testing; target the game PID, not the launcher, and inspect the game exit. |
+| Logoff/shutdown | The hidden window accepts `WM_QUERYENDSESSION`, but only confirmed `WM_ENDSESSION` requests a stop and arms a **four-second deadline**; a cancelled session end leaves the game running. Console logoff/shutdown events also arm that deadline if delivered. Windows may impose a shorter limit or terminate without delivery. |
+| `taskkill /F`, an external `TerminateProcess`, or other forced termination | Bypasses the close work. No save, cache or co-op leave guarantee. |
+
+The Windows-event worker first logs `stop: requested by ...`, calls `rx_close_asked`, then `hos_close_finish`.
+Those are the explicit close hooks also used by the ordinary window and control routes: they keep renderer caches,
+request that shader preparation stop, release frame-generation resources, and flush the host log. They do **not**
+drain arbitrary GPU jobs or guest saves. An older renderer without the close export cannot do that renderer work.
+After these hooks and the log flush return, **only the Windows-event worker** ends with
+`TerminateProcess(GetCurrentProcess(), 0)`, skipping DLL detach. `ExitProcess` would terminate the watchdog before
+DLL detach, so a driver hanging in detach could not be bounded by that watchdog. Normal window/restart and control
+exits still use `ExitProcess` and do not acquire this detach guarantee.
+
+Windows sets no close deadline for `WM_CLOSE`, Ctrl+C or Ctrl+Break, and neither does this helper. The normal close
+can wait ten seconds for preparation and two more for frame-generation teardown, besides cache writes and other
+driver work with no combined bound. A four-second kill on those routes would cut short valid work. Observe their
+process exit; a client/observer timeout is not a reason to label the stop successful or to force it automatically.
+
+Only an **OS-ending event** (console close/logoff/shutdown or confirmed `WM_ENDSESSION`) starts the four-second
+budget, shorter than Windows' usual five-second console-close allowance. Such an event may follow an ordinary
+close already in progress: it arms the budget and wakes the monitor without asking for the close work again.
+Later events never extend it. If explicit close work is still running at the deadline, the monitor terminates this
+process with code **124**. A console handler returning first can instead produce **0xC000013A**
+(`STATUS_CONTROL_C_EXIT`). Both are incomplete stops and may interrupt cache writes. OS scheduling, a shorter
+system deadline, or external termination can preempt this work.
+
+Only `stop: close work done (the game's saves are not waited for)` **together with observed process exit 0** means
+the explicit close hooks returned before exit. It is not a completed-save receipt or proof every cache write
+succeeded. Exit 124, 0xC000013A, any other nonzero exit, a missing marker, or no exit is incomplete/unknown.
+The timeout path deliberately avoids logger locks: if logging is blocked or Windows kills the process first,
+there may be no final timeout line. A log alone cannot prove a clean process exit.
+
+Co-op is not on main. [Pull request 68](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/68) adds a bounded
+BYE/LEAVE and hosted relay/session stop. When integrating it, put its `coop_shutdown` call once in `hos_close_finish`
+before the marker and log flush, so all three routes reach it; do not leave it only in the window-exit wrapper.
+That preserves an attempt, not a delivery guarantee: the relay must actually log the leave. Pending reliable events
+are not drained. Windows delivery, co-op leave/hosted-relay shutdown and the OS-deadline path still need game tests.
+
+The Windows contract is documented by Microsoft: [console handler lifetime and timeouts](https://learn.microsoft.com/en-us/windows/console/handlerroutine),
+[the user32/logoff caveat](https://learn.microsoft.com/en-us/windows/console/setconsolectrlhandler), and
+[message-only windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#message-only-windows).
+A message-only window would not suffice: it cannot be enumerated and does not receive broadcasts.
+
+On Linux, windowless SDL input disables its own SIGTERM/SIGINT-to-quit-event handlers. Those signals therefore end
+the process with the default signal action, **without** the control/window close hooks. Use control `quit` there too
+when those hooks are needed. SIGKILL always bypasses them.
+
 ## Switches for testing and debugging
 
 The running game reads its switches from the environment or from `hookshot_env.txt` beside `image.bin` (one
@@ -165,6 +234,8 @@ See [the format and history rules](temporal-history.md#psychov35-with-dlssdlaa-a
 | `HOS_DISPLAY_MODES=<w>x<h>,<w>x<h>,...` | The screen's display modes for this run, in place of Windows' (`gpu/vk/display_modes.h`): the Insert menu's Aspect ratio and Output resolution rows offer these sizes and the common sizes of their shapes (`display_modes.h` `common_sizes`), for checking a screen you do not have |
 | `HOS_WIDE_MAX_PX=<pixels>` | The most pixels a picture wider or narrower than 16:9 takes (`host/hos_wide_size.h`): 5120x2160's by default; 8294400 is 3840x2160's, the cap before |
 | `RX_OOT_CONTACT_SHADOWS=0`, `RX_OOT_BASE_QUALITY=1` | Over the options file, for this run: Contact shadows Off, Base quality Low (`host/oot_view.c`, Longshot's names: 0 or off is Off and Normal, anything else On and Low) |
+| `HOS_WIDE_UI=0` | The HUD on a screen that is not 16:9 as before (`host/hos_wide_ui.c`): in the middle 16:9 of a wider screen, fitted to a narrower one's width, instead of at the screen's edges. `HOS_WIDE_UI_LOG=<n>` logs the plan's first n changes (each pane with its layout and move), each root layout (the HUD's, a menu's, over the whole picture, or held at the HUD's size) and the plan's time |
+| `HOS_HUD_MAX_RATIO=<ratio>`, `HOS_HUD_FULL_RATIO=<ratio>` | The HUD's limits (`host/hos_wide_ui.c`): its sides reach a screen's edges up to 12:5 (2.4; `0`: at any width), and it keeps its 16:9 size down to 3:2 (1.5), smaller below |
 | `HOS_DYNRES=0`, `HOS_REALTIME_STEP=0`, `HOS_TEXT_SPEED=<0..3>` | Over the options file: Resolution 100% (non-zero: Auto), Game speed Per frame (1: Real time), Text speed |
 | `RX_VK_FRAMEGEN=0`, `RX_VK_FRAMEGEN_MULT=<2..8>`, `RX_VK_PACE=0`, `RX_VK_UPSCALE=<0..2>` | No frame generation whatever the menu says; over the options file: its multiplier, frame pacing, the upscaling filter |
 | `RX_VK_DEVICE=<n>` | The graphics card listed as `vk: device <n>` in the log, over the menu's GPU device |
@@ -176,6 +247,93 @@ See [the format and history rules](temporal-history.md#psychov35-with-dlssdlaa-a
 | `HOS_MEMINFO_OLD=1` | The used memory the game is told (`QueryMemoryInfo`, svc `GetInfo` 7 and 22) is the program and the system's share alone, as before. By default it adds the heap and the pages the game mapped through `AllocateMemoryPages`, at most the console's total (`hos_used_memory`, `host/hos_mem.c`): told less, OoT kept mapping pages for its caches (7.9 GB in a long session). For A/B |
 | `HOS_HEAP_COMMIT=1` | Windows: the whole heap committed at `SetMemoryHeapSize`, as before. By default it is only reserved and committed 64 KB at a time as it is first touched (`commit_on_touch`, `host/mkw_glue.c`), and host calls that hand guest memory to the kernel (`nn_fs.c`'s reads and writes) commit their range first; a commit refused at Windows' commit limit then shows mid-play instead of at the heap's setup. For A/B |
 | `HOS_PAGES_LIMIT=1` | A diagnostic: `AllocateMemoryPages` is refused past the console's total (heap and mapped pages), as on the console. Keep it off: OoT retries a refused allocation forever |
+
+### Crash and unclean-end records
+
+The game keeps a local text record in `bug-reports/pending/crash-<UTC time>.txt`
+after an unhandled exception, Linux SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT, the
+Windows heap-corruption/fail-fast codes already reported by the host, `hos_fatal`,
+or a fatal renderer exit (device loss has its own reason). A same-second collision
+adds the process id and a counter; an older record is never overwritten.
+The existing `CRASH:` log lines remain unchanged. Nothing is uploaded or opened.
+Fatal-message collection runs in the shared host logger before its thread and level tags are
+added. Both ordinary and levelled host logging keep their existing formatting.
+Each start gets a random `run_id`, logged immediately after the version line, before
+record-pruning notes, and copied into its records.
+Match that id, not a rotated log's current filename, to find the right run.
+An unclean-end record keeps the previous marker's id.
+
+The text has the failed run's version, UTC time, uptime, exception/signal code,
+fault-address class (not the address), thread, module basenames and offsets,
+bounded host and guest backtraces, and the guest registers already printed in
+the log. It does not copy the memory near those registers, saves, full paths or
+environment values. Last-present age is `unknown` when the host has no timestamp.
+Offsets are relative to the module's load base, the same numbers as the existing
+`CRASH:` lines, not offsets in the file. Ordinary namespace-qualified thread
+names such as `sead::MainThread` are retained; addresses, paths and identities
+are still redacted.
+The Linux host trace is a checked frame-pointer chain, and may stop early in
+optimized code; the existing log still attempts its longer glibc backtrace.
+Linux core-dump settings are neither requested nor changed. The record's pid and
+time can locate a core the system kept itself; no core is copied into a report.
+Real hardware faults re-fault with their original signal information, so their
+system core dumps are unchanged. Only externally sent signals are re-raised.
+
+Each process owns an OS-locked `bug-reports/running/<pid>.running` marker.
+At the next start, an unlocked marker without a completed crash record produces
+an **unclean-end**, not a crash, record: `unclean-<UTC time>.txt`. It means only
+that the last run did not end cleanly. It cannot distinguish a power cut,
+forced termination, an out-of-memory kill, or a handler that could not run.
+Only file size/time and named trouble flags from the last log's tail are added,
+not arbitrary log text. Recovery runs before log rotation. The private marker keeps
+the host's selected destination (`hookshot_log.txt`)
+or an externally redirected stderr file, rather than assuming a loose log.
+Live markers are skipped, even when two games use one folder; process-id liveness is not the test.
+SIGTERM, SIGINT and SIGHUP are deliberately not crash signals here. Logout,
+Ctrl-C or a test timeout can therefore leave an unclean-end record. Its fixed
+note says: "ended from outside or lost power, not necessarily a crash".
+Normal returns, control quit and window close/restart remove only their own
+marker and empty staging file, never earlier reports. A read-only
+folder disables recording without preventing play. Disk errors or an exhausted
+faulting stack can still prevent a record; this is not a crash-recovery facility.
+
+At startup, only the newest **15** crash/unclean text records are retained, by
+the UTC in their filenames (oldest first removed). A later crash can add one:
+at most 16 for sequential runs, or 17 with two games running together. Only
+regular files matching these exact names in `pending/` are pruned. Symlinks,
+directories, stall records, local-only dumps and completed menu reports are
+untouched. If removal fails, the extra file stays and one fixed warning follows
+the version/run-id banner. There is no pruning or cross-process wait in a crash.
+
+On Windows, `HOS_CRASH_MINIDUMP=1` additionally asks a startup-created worker for
+a dump in **`bug-reports/local-only/`**, after the text record is durable.
+Only an exception filter requests a dump; `hos_fatal` and renderer-fatal records
+remain text-only. The `vk: device lost:` prefix is captured before later driver
+queries, even if the terminal `vk: FATAL:` never arrives. The existing opt-in
+`RX_VK_FAULT_INFO` query before that prefix can still hang before capture.
+It is off by default, for a developer debugging their own build, and **must not
+be shared**: thread stacks can contain fragments of game data and private data.
+The text says `dump: off` or `dump: requested locally, not for sharing`; a request
+is not proof that DbgHelp succeeded. The failing thread waits at most two seconds.
+The worker writes a one-line `.outcome.txt` beside its local-only dump: written,
+failed, timed out waiting, or skipped because another report worker was using
+DbgHelp. The shared guard is non-blocking and is taken only on workers, before
+any thread suspension. The public text is never changed after publication.
+
+The exact flags are `MiniDumpNormal | MiniDumpFilterMemory |
+MiniDumpFilterModulePaths | MiniDumpWithoutOptionalData |
+MiniDumpWithoutAuxiliaryState`. Microsoft's
+[type reference](https://learn.microsoft.com/en-us/windows/win32/api/minidumpapiset/ne-minidumpapiset-minidump_type)
+defines Normal as the information for all threads' stack traces; the filters keep
+stack pointers needed for unwinding, remove module-path information, and reduce
+optional/auxiliary memory. The callback also excludes module code/data sections
+and CodeView/miscellaneous records (which can hold build paths). No full-memory,
+heap/private-memory, indirectly referenced memory, or data-segment flag is used.
+These filters **do not guarantee privacy**. Size depends on the threads and their
+stacks; a typical game-dump size has not been measured. The game-free Windows
+fixture prints its tiny child's actual dump size, not a game-size estimate.
+[Microsoft recommends a separate process, or a dedicated thread](https://learn.microsoft.com/en-us/windows/win32/api/minidumpapiset/nf-minidumpapiset-minidumpwritedump);
+even the dedicated worker can fail or stall after heap/loader corruption.
 
 ### Input for scripted runs
 
@@ -221,6 +379,7 @@ case-sensitive, and an unknown one is ignored.
 | `HOS_SAMPLE=<thread>` + `HOS_SAMPLE_FILE=<file>` | One thread's stacks, sampled every millisecond (needs `HOS_PROFILE`); `python -I scripts/prof.py <file>` reads them |
 | `HOS_SAMPLE_ALL=<file>` | Every game and renderer thread every 2 ms while `<file>.go` exists (needs `HOS_PROFILE`); `scripts/crit.py`, `scripts/vkprof.py`, `scripts/hotlist.py` and `scripts/cpu_report.py` (the [CPU profile](cpu-profile.md): CPU time by category, thread and function, and what limits the frame) read it (on Linux with `RX_MAPS=<game folder>`: they name frames from its `hookshot` and `hookshot_vk.so`) |
 | `HOS_CHAIN=<file>` | While `<file>.go` exists, every wait of a game thread that blocks, every signal that can end one, every sleep and every present, with the time, the thread, the object and the caller; written to `<file>` when `<file>.go` goes away (about 2 million records at most). `python -I scripts/chain.py <file> [<HOS_SAMPLE_ALL file>]` walks each frame back from its present (the thread that ran, the wait that stopped it, the thread whose signal ended it) and prints the frame's critical path by thread: running, wake-ups, sleeps, and, with a sample file of the same run, the functions on it |
+| `HOS_HLE_STATS=1` | About every 5 s, calls of each HLE function and host call (`hle:` lines, most called first), with measured monotonic clock boundaries. `scripts/cpu_report.py --calls` joins complete blocks to native frames in that clock span; per-call occupancy estimates require the same run's timestamped stacks. Off by default; take performance numbers from a run without counting |
 | `HOS_THREAD_TIMES=<seconds>` | Every interval, the threads that used over 5% of a core |
 | `HOS_FPS_LOG` (set), `HOS_PRESENT_TRACE=<csv>` | The game's frame limiter, VRR flags and nominal rate every 300 presents, and the game clock's speed (1.000: real time); a CSV line per game present with host-clock times before queue flushing, around the renderer call, after virtual-core reacquisition, and at the return counter. These are CPU wall times, not GPU completion or scanout; async rendering measures the enqueue call. Unset/empty trace adds no clock reads |
 | `HOS_FPS_MAX=30` or `<61-1000>` | A frame rate cap for one run, over the Game frame rate cap row (1000 is Uncapped's) |
@@ -355,6 +514,7 @@ Pipeline-cache file ownership, temporary storage and failure behavior are descri
 | `RX_VK_NAN_GUARD=0` | No NaN guard on float colour outputs (on by default on every card: one NaN texel spreads through bloom into glowing blocks) |
 | `RX_VK_FIFO=1`, `RX_VK_IMMEDIATE=1` | V-Sync On (FIFO) or Off (immediate) for one run, over the menu's V-Sync row |
 | `HOS_VCORES=0`, `HOS_CORES=<1..8>`, `HOS_RESERVE_CORE=0` | No virtual cores; the cores the game sees (6); no core kept for the replay (one is, with 8 or more logical processors) |
+| `HOS_NATIVE_ZSTD=1/2`, `HOS_NATIVE_ZSTD_FRAMES` (set) | The game's zstd decodes on the host's libzstd 1.5.7 (`host/hos_zstd.c`), both off by default: `HOS_NATIVE_ZSTD` the stream decode (ParallelDecompThread; 1 gives the virtual core up while it decodes, 2 keeps it), `HOS_NATIVE_ZSTD_FRAMES` the resource loaders' whole-buffer decode (the ARes_Loading threads). The log names each switch that is on, and each kind of decode that still runs lifted, once |
 
 ### Building
 

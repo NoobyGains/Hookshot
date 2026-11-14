@@ -92,6 +92,8 @@ extern char** environ;
 
 namespace ImGui { IMGUI_API void RegisterUserTexture(ImTextureData* tex); }
 namespace mkwvk {
+/// (hookshot) this build's version (nx2/version.py), for files written beside the game (HOS_COUNTERS' first line)
+const char* build_version() { return HOOKSHOT_VERSION; }
 int display_refresh_mhz();   // (vk_main.cpp: the window's display, asked once a second at most: the FPS counter's V-Sync target)
 HWND app_window();
 
