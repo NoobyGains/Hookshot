@@ -389,6 +389,11 @@ With `"wait": false` the reply is at once, with `"sent": null`. The game logs it
 **quit**: the reply, then the game exits as when its window is closed (the log flushed, exit code 0). The socket is
 removed.
 
+**relaunch**: the reply (`"relaunching":true`), then the game starts again as the Insert menu's Restart now does: the same
+command and environment, so the bridge comes back on the same socket name from the new process. `unavailable` for a game
+that cannot. `python -I scripts/hookshot_ctl.py relaunch [--timeout 120]` waits until the new process answers (its
+`status` uptime is shorter than the wait, so the old one answering is not taken for it) and prints how long it took.
+
 ## Saves
 
 **saves** (no opt-in needed: it lists files, reads no game memory): the folder the game's saves are mounted from
