@@ -46,6 +46,8 @@ struct HosThread {
        hos_vcore_back) */
     int vc_held, vc_last, vc_queued, vc_escaped, vc_remask;
     volatile int vc_kick;
+    int vc_first;   /* (HOS_VCORE_FIRST: named there, ahead of every guest priority for a virtual core) */
+    int vc_turned;  /* (a first thread that gave its core up by turn: by guest priority until it takes one; vc_lock) */
     int64_t vc_since;
     CONDITION_VARIABLE vc_cv;
     /* (hookshot) fibers: the context running now (NULL: ctx, the thread's own), the thread's host fiber once it
@@ -530,6 +532,7 @@ HosThread *hos_thread_of(uint64_t guest_tt) {
     return r;
 }
 
+static int vc_first_named(const char *name);   /* (HOS_VCORE_FIRST, below) */
 Ctx *hos_boot_main_thread(uint64_t stack_size) {
     HosThread *t = (HosThread *)calloc(1, sizeof *t);
     t->guest_tt = hos_sys_alloc(0x400, 0x10);      /* a ThreadType for the main thread; the SDK never made one */
@@ -540,6 +543,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     t->ideal_core = 0;
     t->started = 1;
     snprintf(t->name, sizeof t->name, "MainThread");
+    t->vc_first = vc_first_named(t->name);
     __atomic_store_n(&t->serial, 1, __ATOMIC_RELAXED);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);   /* a real handle, for the profiler */
@@ -603,6 +607,7 @@ HosThread *hos_thread_create(uint64_t guest_tt, uint64_t entry, uint64_t arg, ui
     t->ideal_core = core;
     t->id = InterlockedIncrement64(&next_id);
     snprintf(t->name, sizeof t->name, "Thread_%llx", (unsigned long long)entry);
+    t->vc_first = vc_first_named(t->name);
     setup_guest(t);   /* FPCR starts at 0, as the kernel does it; TOTK sets FZ itself (nnMain+0x474, thread entries) */
     track(t);
     return t;
@@ -694,9 +699,37 @@ int64_t hos_spin_ns(void) {
     return hos_thread_serial(hos_self()) ? b >> 32 : b & 0xFFFFFFFF;
 }
 
+/* HOS_VCORE_FIRST=<name part>,... (experiment, off by default): the threads whose name holds one of the parts (a
+   case-sensitive substring; spaces around a part are skipped) get a virtual core before any other, as if their priority
+   were above every guest priority (their guest priority - 64; Horizon's are 0-63, so first threads keep their guest
+   order among themselves): a waiter asks a worse holder for its core at once, and a waiter that isn't a first thread
+   never asks a first thread for its core at once, even one better by guest priority (it waits for the time slice). A
+   first thread's turns still go by guest priority (vc_turn): it gives its core to a waiter as good by guest priority at
+   a yield and, after the time slice, when that waiter asks; until it takes a core again it then ranks by its guest
+   priority (vc_turned), so the waiter keeps the core for a time slice instead of being asked for it back at once. The
+   guest's own priority (GetThreadPriority) and the host thread's priority stay as they are. OoT's Presentation Thread
+   (the renderer's replay runs on it with no core held) wakes when the main thread hands it the frame, and needs a core
+   for the guest code before its submit just as the six BaseProcExecutors, woken by the same hand-off, take all six: at
+   Lon Lon Ranch it waited 1.01 ms a frame for one on the frame's critical path (HOS_CHAIN, Hookshot). */
+static int vc_first_named(const char *name) {   /* (at each naming, a few a run: the variable read each time) */
+    const char *parts = getenv("HOS_VCORE_FIRST");
+    for (const char *p = parts ? parts : ""; *p;) {
+        const char *end = strchr(p, ',');
+        const char *stop = end ? end : p + strlen(p), *a = p, *b = stop;
+        while (a < b && (*a == ' ' || *a == '\t')) a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+        const size_t n = (size_t)(b - a);
+        char part[64];
+        snprintf(part, sizeof part, "%.*s", (int)(n < sizeof part ? n : sizeof part - 1), a);
+        if (part[0] && strstr(name, part)) return 1;
+        p = end ? end + 1 : stop;
+    }
+    return 0;
+}
 void hos_thread_set_name(HosThread *t, const char *name) {
     snprintf(t->name, sizeof t->name, "%s", name);
     __atomic_store_n(&t->serial, serial_name(t->name), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
+    __atomic_store_n(&t->vc_first, vc_first_named(t->name), __ATOMIC_RELAXED);   /* (as serial: another thread may name it) */
     if (t->handle) {
         wchar_t w[48];
         MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);
@@ -1729,8 +1762,20 @@ static unsigned vc_allowed(HosThread *t) {
     return m ? m : all;   /* (mask 0 is no affinity; vc_free_for prefers the cached/last core) */
 }
 /* a runs before b */
+/* the priority the virtual cores go by: a first thread's (HOS_VCORE_FIRST) is above every guest priority, in guest
+   order among first threads, except after it gave its core up by turn, until it takes one again (vc_turned); holding
+   vc_lock */
+static int vc_prio(const HosThread *t) {
+    return __atomic_load_n(&t->vc_first, __ATOMIC_RELAXED) && !t->vc_turned ? t->priority - 64 : t->priority;
+}
+/* w may take t's core in a turn (a yield of t's, or after the time slice): as good in that order, or, t being a first
+   thread, as good by guest priority: a first thread comes first, but its yields and slices go by guest priority (a
+   first thread waiting by yielding for a job thread pinned to its own core kept that core until the 2 s escape) */
+static int vc_turn(const HosThread *w, const HosThread *t) {
+    return vc_prio(w) <= vc_prio(t) || (__atomic_load_n(&t->vc_first, __ATOMIC_RELAXED) && w->priority <= t->priority);
+}
 static int vc_better(HosThread *a, HosThread *b) {
-    return a->priority != b->priority ? a->priority < b->priority : a->vc_since < b->vc_since;
+    return vc_prio(a) != vc_prio(b) ? vc_prio(a) < vc_prio(b) : a->vc_since < b->vc_since;
 }
 /* a free core t may run on (its last one, its ideal one, then the lowest), or -1; holding vc_lock */
 static int vc_free_for(HosThread *t) {
@@ -1786,6 +1831,7 @@ static void vc_take(HosThread *t, int c) {
     t->vc_last = c + 1;
     t->vc_kick = 0;
     t->vc_remask = 0;
+    t->vc_turned = 0;   /* (a first thread that gave its core up by turn comes first again) */
     vc_sync_tls(t, c);
 }
 static void vc_dequeue(HosThread *t) {
@@ -1854,13 +1900,13 @@ static void vc_acquire(HosThread *t) {
         HosThread *worst = NULL;
         for (int k = 0; k < vc_cores(); k++) {
             HosThread *h = vc_owner[k];
-            if ((m >> k & 1) && h && h->priority > t->priority && (!worst || h->priority > worst->priority)) worst = h;
+            if ((m >> k & 1) && h && vc_prio(h) > vc_prio(t) && (!worst || vc_prio(h) > vc_prio(worst))) worst = h;
         }
         if (!worst && hos_now_ns() - t0 > slice)
             for (int k = 0; k < vc_cores() && !worst; k++)
-                if ((m >> k & 1) && vc_owner[k] && vc_owner[k]->priority == t->priority) worst = vc_owner[k];
+                if ((m >> k & 1) && vc_owner[k] && vc_turn(t, vc_owner[k])) worst = vc_owner[k];
         if (worst && !worst->vc_kick) {
-            worst->vc_kick = worst->priority > t->priority ? 1 : 2;
+            worst->vc_kick = vc_prio(worst) > vc_prio(t) ? 1 : 2;
             Ctx *rc = worst->run_ctx;   /* (a fiber's context while it runs one) */
             __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELAXED);
             vc_st.kicks++;
@@ -1885,9 +1931,9 @@ static void vc_acquire(HosThread *t) {
                 for (int k = 0; k < vc_cores() && len < 200; k++)
                     if (m >> k & 1)
                         len += snprintf(who + len, sizeof who - len, " core %d: %s (%d)%s;", k,
-                                        vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_owner[k]->priority : 0,
+                                        vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_prio(vc_owner[k]) : 0,
                                         vc_owner[k] && vc_owner[k]->vc_kick ? " asked" : "");
-                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, t->priority, waited / 1e6, who);
+                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, vc_prio(t), waited / 1e6, who);
             }
             break;
         }
@@ -1909,17 +1955,26 @@ static void vc_release(HosThread *t) {
     vc_grant(c);
     ReleaseSRWLockExclusive(&vc_lock);
 }
-/* gives the core to a waiter allowed on it that is better than t (strict) or as good (a yield) */
+/* gives the core to a waiter allowed on it that is better than t (strict) or as good (a yield, or a time slice's ask) */
 static void vc_yield(HosThread *t, int strict) {
     if (!t->vc_held) return;
     AcquireSRWLockExclusive(&vc_lock);
     const int c = t->vc_held - 1;
     /* a mask change that excludes the held core must move even when nobody waits */
-    int any = t->core_mask == 0 ? (c != vc_pref_core(t)) : !((t->core_mask >> c) & 1);
-    for (int i = 0; i < vc_nq && !any; i++) {
+    const int moved = t->core_mask == 0 ? (c != vc_pref_core(t)) : !((t->core_mask >> c) & 1);
+    const int first = __atomic_load_n(&t->vc_first, __ATOMIC_RELAXED);
+    int better = 0, turn = 0;
+    for (int i = 0; i < vc_nq && !better && !(turn && !first); i++) {   /* (not first: the first waiter that may take it) */
         HosThread *w = vc_queue[i];
-        any = (vc_allowed(w) >> c & 1) && (strict ? w->priority < t->priority : w->priority <= t->priority);
+        if (!(vc_allowed(w) >> c & 1)) continue;
+        better = vc_prio(w) < vc_prio(t);
+        turn |= strict ? better : vc_turn(w, t);
     }
+    const int any = moved || turn;
+    /* a first thread that gives its core up by turn (to a waiter no better by vc_prio) asks for one by guest priority
+       until it takes one: otherwise its vc_acquire would ask the waiter for the core back at once (vc_kick 1), and the
+       waiter would run one checkpoint's work per turn instead of its time slice */
+    if (turn && !better && first) t->vc_turned = 1;
     t->vc_kick = 0;
     if (any) vc_st.yields++;
     ReleaseSRWLockExclusive(&vc_lock);
