@@ -72,6 +72,8 @@ static uint8_t mem[0x10000];
 #define POOL_MAGIC 0x4c4f4f50u
 static void hos_fatal(void *c, const char *m) { (void)c; fprintf(stderr, "%s\n", m); exit(2); }
 static void hos_log(const char *f, ...) { (void)f; }
+static void *hos_xcalloc(size_t n, size_t s, const char *what) { void *p = calloc(n, s); if (!p) hos_fatal(NULL, what); return p; }
+static void *hos_xrealloc(void *o, size_t s, const char *what) { void *p = realloc(o, s); if (!p) hos_fatal(NULL, what); return p; }
 static int video_log(void) { return 0; }
 static uint64_t host_obj; static uint32_t host_magic; static void *host_p;
 static void set_host(uint64_t obj, uint32_t magic, void *p) { host_obj = obj, host_magic = magic, host_p = p; }
