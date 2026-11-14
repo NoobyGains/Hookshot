@@ -1,7 +1,7 @@
 /* (hookshot) The HUD laid out for the picture's shape (hos_wide_ui_tick below): at its 16:9 size, what sits at a side or
    corner of its 16:9 canvas moved out (or in) to the screen's, as a layout made for that shape would place it; panes
    spanning the canvas drawn the screen's width. The pane planner is ozwaldorf's ("Extended" ultrawide menus,
-   https://github.com/NotRexed/Hookshot/pull/2843), here for the HUD's layouts on every shape, by
+   upstream #2843), here for the HUD's layouts on every shape, by
    default, both ways and up and down; the menus are not moved (on a narrower screen they are drawn smaller to fit).
 
    The game's 2D layouts keep their panes in an array (the layout's +0x100, 0xb0 bytes each). f_8154cab0 makes a pane's
