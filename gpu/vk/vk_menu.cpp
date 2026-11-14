@@ -56,6 +56,7 @@
 #include "vk_bug_report.h"   // (the Gameplay tab's Bug report: what it writes, and how)
 #include "vk_screenshot.h"   // (the Controls tab's Screenshot key: the press, and the note once the picture is written)
 #include "../../host/hos_wide.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
+#include "../../host/hos_fopen_write.h"   // (hookshot_options.ini: not through a link)
 #include "vk_fsr3.h"      // (the Upscaler row: whether AMD FSR 3.1 runs on this GPU)
 #include "vk_fsr3fi.h"    // (the Frame generation row: whether FSR 3.1 makes the frame)
 #include "vk_fsr4.h"
@@ -2603,7 +2604,7 @@ void save() {
     // (hookshot) the lines that are not the menu's are kept: the controls, pad_ and key_ (host/nn_hid.c), and their toggle_ flags
     // (and every other line the menu does not write, such as discord_app_id=: they were dropped at the next save)
     std::string kept, others;
-    if (FILE* f = fopen(ini_path().c_str(), "r")) {
+    if (FILE* f = hos_fopen_read(ini_path().c_str())) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             if (!strncmp(line, "pad_", 4) || !strncmp(line, "key_", 4) || !strncmp(line, "toggle_", 7)) {
@@ -2640,7 +2641,7 @@ void save() {
     else through = lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
 #endif
     const std::string part = through ? path : path + ".new";
-    if (FILE* f = fopen(part.c_str(), "w")) {
+    if (FILE* f = hos_fopen_write(part.c_str(), "w")) {
         for (const Row& r : rows) {
             if (r.value == &opts.output_res) {   // (the size itself: host/nn_applet.c reads it)
                 const int v = saved_value(r.value);
@@ -4878,7 +4879,7 @@ bool write_picture_file(const std::string& path, const TeleportPicture& p) {
     std::vector<unsigned char> rgb((size_t)p.w * p.h * 3);
     for (size_t i = 0, n = (size_t)p.w * p.h; i < n; ++i)
         rgb[i * 3] = p.rgba[i * 4], rgb[i * 3 + 1] = p.rgba[i * 4 + 1], rgb[i * 3 + 2] = p.rgba[i * 4 + 2];
-    FILE* f = fopen((path + ".tmp").c_str(), "wb");
+    FILE* f = hos_fopen_write((path + ".tmp").c_str(), "wb");   // (not through a link)
     if (!f) return false;
     const uint32_t wh[2] = {p.w, p.h};
     fwrite(kPictureMagic, 1, 4, f), fwrite(wh, 4, 2, f), fwrite(rgb.data(), 1, rgb.size(), f);
@@ -5823,7 +5824,7 @@ void menu_init() {
         const char* hearts = getenv("HOS_OOT_PROTECT_HEARTS");
         protect_hearts.store(hearts && !strcmp(hearts, "1"));
     }
-    if (FILE* f = fopen(ini_path().c_str(), "r")) {
+    if (FILE* f = hos_fopen_read(ini_path().c_str())) {
         has_options = true;
         char line[80];
         bool has_resolution = false;

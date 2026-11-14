@@ -39,10 +39,14 @@ class PromptPackages(unittest.TestCase):
                 archive.writestr(prefix + "Lib/site-packages/" + folder + "/METADATA", metadata)
 
     def package(self):
+        self.pinned = []
+
+        def pip_run(args, check):   # (the hashed requirements file is gone once pip has run: read it here)
+            self.pinned.append(Path(args[args.index("-r") + 1]).read_text(encoding="utf-8"))
         with patch.object(release_parts, "named_part", return_value=str(self.part)), \
                 patch.object(release_parts, "get", side_effect=AssertionError("no network in this fixture")), \
                 patch.object(release_parts, "extract", wraps=release_parts.extract) as extracted, \
-                patch.object(release_parts.subprocess, "run") as pip, redirect_stdout(io.StringIO()):
+                patch.object(release_parts.subprocess, "run", side_effect=pip_run) as pip, redirect_stdout(io.StringIO()):
             self.assertEqual(release_parts.python_packages("authored-setup.txt", str(REQUIREMENTS), str(self.tools)), 0)
             return pip, extracted
 
@@ -58,15 +62,33 @@ class PromptPackages(unittest.TestCase):
         self.assertEqual(command[command.index("--python-version") + 1], "3.14")
         target = command.index("--target")
         self.assertEqual(Path(command[target + 1]), self.tools / "python/Lib/site-packages")
-        requested = command[target + 2:]
-        self.assertEqual(len(requested), 1)
+        # (only the missing pin, each wheel held to requirements-lock.txt's hashes, as the AppImage's Python is)
+        self.assertEqual(command[target + 2], "--require-hashes")
+        self.assertEqual(command[target + 3], "-r")
+        self.assertEqual(len(command), target + 5)
+        self.assertFalse(Path(command[target + 4]).exists(), "the hashed requirements file is removed after pip")
+        self.assertEqual(len(self.pinned), 1)
+        requested = self.pinned[0].split()
         name, version = requested[0].split("==")
         self.assertEqual(name, "archspec")
         self.assertGreaterEqual(tuple(map(int, version.split("."))), (0, 2))
         self.assertIn(requested[0], self.pins)
+        self.assertGreater(len(requested), 1)
+        self.assertTrue(all(w.startswith("--hash=sha256:") and len(w) == 14 + 64 for w in requested[1:]))
         self.assertEqual(pip.call_args.kwargs, {"check": True})
         extracted.assert_called_once()
         self.assertEqual((self.tools / "python/python314.dll").read_bytes(), b"authored version marker")
+
+    def test_a_pin_the_lock_does_not_hold_stops_before_anything_is_unpacked(self):
+        self.python_part(pin for pin in self.pins if not pin.startswith("archspec=="))
+        lock = self.root / "lock.txt"
+        lock.write_text("archspec==0.1.0 --hash=sha256:%s\n" % ("1" * 64), encoding="utf-8")
+        with patch.object(release_parts, "named_part", return_value=str(self.part)), \
+                patch.object(release_parts, "extract") as extracted, patch.object(release_parts.subprocess, "run") as pip, \
+                self.assertRaises(SystemExit):
+            release_parts.python_packages("authored-setup.txt", str(REQUIREMENTS), str(self.tools), lock=str(lock))
+        pip.assert_not_called()
+        extracted.assert_not_called()
 
     def test_complete_python_part_is_reused_without_pip_or_extraction(self):
         self.python_part(self.pins)

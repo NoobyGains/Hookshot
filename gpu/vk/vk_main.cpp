@@ -3,6 +3,7 @@
 // swapchain, and the rx_* table (vk_api.h). The NVN replay itself is vk_replay.cpp.
 #include "vk_paths.h"
 #include "vk_loader.h"
+#include "../../host/hos_fopen_write.h"   // (hookshot_options.ini and the skip marker: regular files only, not written through a link)
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +44,7 @@ static_assert(mkwvk::kQueueGraphics == VK_QUEUE_GRAPHICS_BIT && mkwvk::kQueueCom
 #include "vk_progress.h"
 #include "vk_programs.h"
 #include "mesh_mode.h"
+#define CRASH_MARKERS_OPEN_WRITE(path) hos_fopen_write(path, "wb")   // (the markers: not written through a link)
 #include "crash_markers.h"   // (mkwvk_close_asked: a close is not a crash)
 #ifndef HOOKSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "hookshot_env.h"
@@ -385,7 +387,7 @@ bool create_device() {
         const DWORD len = game_module_path(exe, MAX_PATH);   // (the game folder, not bin beside the launcher: vk_paths.h)
         std::string ini(exe, len);
         ini = ini.substr(0, ini.find_last_of("\\/") + 1) + "hookshot_options.ini";
-        if (FILE* fl = fopen(ini.c_str(), "r")) {
+        if (FILE* fl = hos_fopen_read(ini.c_str())) {
             char line[80];
             int old = 0;
             while (fgets(line, sizeof line, fl))
@@ -689,7 +691,7 @@ bool create_device() {
         std::string ini(exe, n);
         ini = ini.substr(0, ini.find_last_of("\\/") + 1) + "hookshot_options.ini";
         int v = 0;   // (Auto)
-        if (FILE* f = fopen(ini.c_str(), "r")) {
+        if (FILE* f = hos_fopen_read(ini.c_str())) {
             char line[80];
             while (fgets(line, sizeof line, f))
                 if (!strncmp(line, "robust_buffers=", 15)) {
@@ -1378,7 +1380,7 @@ void prepare_watchdog() {
                     logf("vk: preparation: STOPPED: %s waited %d s on the GPU driver, %s. The pipelines are made; only this "
                          "file is left out. Updating the GPU driver may help", what, save_stall_s,
                          faults ? "which faulted (above)" : "which still has pipelines it did not finish");
-                if (FILE* f = fopen(skipped_path().c_str(), "wb")) fclose(f);
+                if (FILE* f = hos_fopen_write(skipped_path().c_str(), "wb")) fclose(f);
                 prepare_end(4);
             }
             // (its own lines, at most one every quiet_s: while nothing has moved, what it waits on, whatever else the log says (the
@@ -1624,7 +1626,7 @@ bool started_up() {
         }
         return true;
     }
-    if (FILE* f = fopen(skipped_path().c_str(), "rb")) {
+    if (FILE* f = hos_fopen_read_binary(skipped_path().c_str())) {
         fclose(f);
         logf("vk: the shaders' preparation was skipped at the build: left to when each is first drawn");
         return true;

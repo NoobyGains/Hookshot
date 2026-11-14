@@ -32,6 +32,10 @@ DRIVER = r'''#define _CRT_SECURE_NO_WARNINGS 1
 #ifndef _WIN32
 #define _fseeki64 fseeko
 #endif
+// (host/hos_fopen_write.h's no-link write and hos_fopen_read.h's regular-file read: plain fopen here, as their windows.h
+// would clash with this fixture's own stand-ins)
+static inline FILE* hos_fopen_write(const char* path, const char* mode) { return fopen(path, mode); }
+static inline FILE* hos_fopen_read_binary(const char* path) { return fopen(path, "rb"); }
 static int fails, logged;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); fails++; } } while (0)
 static void logf(const char*, ...) { logged++; }

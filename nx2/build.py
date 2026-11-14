@@ -1433,6 +1433,9 @@ def main():
                                    os.path.join(GPU, "compat"))
         vdeps = tree_headers(vk, os.path.join(GPU, "render"), os.path.join(GPU, "compat"),
                              os.path.join(GPU, "third_party", "suyu", "video_core", "textures"), os.path.join(kit.ROOT, "game"))
+        # (hookshot) and the host's headers the back end includes (vk_menu.cpp, vk_draw.cpp): a change to one of them
+        # rebuilt nothing, and the objects kept the old code
+        vdeps += b"".join(open(os.path.join(HOST, h), "rb").read() for h in ("hos_fopen_write.h", "hos_fopen_read.h", "hos_wide.h", "hos_wide_size.h"))
         opennr, opennr_ptx, opennr_count = opennr_jobs(cxx, vk, gen_dir, obj_dir, vflags, vdeps)
         print("vk: open neural rendering (OpenDLSS-NR): %s" % (("compiled in, %d PTX kernels" % opennr_count) if opennr
                                                                else "left out (no third_party/opendlss-nr)"))

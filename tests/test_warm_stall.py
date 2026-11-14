@@ -67,7 +67,12 @@ HEAD = r'''
 #include <unordered_map>
 #include <vector>
 #include "warm_bounded.h"
+#define CRASH_MARKERS_OPEN_WRITE(path) std::fopen(path, "wb")   // (the markers: plain here, as host/hos_fopen_write.h needs windows.h)
 #include "crash_markers.h"   // (precompile_warm begins and ends its marker through it, as vk_draw.cpp includes it)
+// (host/hos_fopen_write.h's no-link write and hos_fopen_read.h's regular-file read: plain fopen here, as their windows.h
+// would clash with this fixture's own stand-ins)
+static inline FILE* hos_fopen_write(const char* path, const char* mode) { return fopen(path, mode); }
+static inline FILE* hos_fopen_read_binary(const char* path) { return fopen(path, "rb"); }
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK failed line %d: %s\n", __LINE__, #c); std::_Exit(7); } } while (0)
 using VkPipeline = uintptr_t;
 using VkPrimitiveTopology = int;

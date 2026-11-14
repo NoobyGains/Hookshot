@@ -41,6 +41,7 @@ def main():
 #include <system_error>
 #include <vector>
 static int logged = 0;
+static FILE* hos_fopen_write(const char* path, const char* mode) { return std::fopen(path, mode); }   // (host/hos_fopen_write.h: plain here)
 void logf(const char*, ...) { logged++; }   // (what the menu logs for a file it leaves out)
 ''' + picture + magic + "\n" + reader + "\n" + writer + r'''
 namespace fs = std::filesystem;

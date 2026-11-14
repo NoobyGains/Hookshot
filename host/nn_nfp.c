@@ -15,6 +15,7 @@
  * Nothing of a dump leaves the PC, and none is in the repository. */
 #include "hos.h"
 #include "hos_paths.h"
+#include "hos_fopen_write.h"   /* (the tags the game and the scan write: not through a link) */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -82,13 +83,13 @@ const char *hos_nfc_dir(void) {
     return dir;
 }
 
-static FILE *open_utf8(const char *path, const char *mode) {
+static FILE *open_utf8_read(const char *path) {   /* (writes go through hos_fopen_write, which takes UTF-8 paths itself) */
 #ifdef _WIN32
-    wchar_t w[700], m[8];
-    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 700) || !MultiByteToWideChar(CP_UTF8, 0, mode, -1, m, 8)) return NULL;
-    return _wfopen(w, m);
+    wchar_t w[700];
+    if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 700)) return NULL;
+    return _wfopen(w, L"rb");
 #else
-    return fopen(path, mode);
+    return fopen(path, "rb");
 #endif
 }
 
@@ -168,7 +169,7 @@ static void list_files(void) {
 
 /* A tag's bytes from its file: 1 when it is an NTAG215 dump with an NFC tag's model on it */
 static int load_tag(const char *path, uint8_t out[TAG_SIZE]) {
-    FILE *f = open_utf8(path, "rb");
+    FILE *f = open_utf8_read(path);
     if (!f) return 0;
     static uint8_t raw[16384];
     const size_t n = fread(raw, 1, sizeof raw - 1, f);
@@ -222,7 +223,7 @@ static void area_load(void) {
     area_there = area_open = 0, area_id = 0;
     memset(area, 0, sizeof area);
     area_path(path, sizeof path);
-    FILE *f = open_utf8(path, "rb");
+    FILE *f = open_utf8_read(path);
     if (!f) return;
     uint8_t head[8];
     if (fread(head, 1, 8, f) == 8 && !memcmp(head, "LSA1", 4) && fread(area, 1, AREA_SIZE, f) == AREA_SIZE)
@@ -244,7 +245,7 @@ static void area_save(void) {
         }
         make_dir(dir);
     }
-    FILE *f = open_utf8(path, "wb");
+    FILE *f = hos_fopen_write(path, "wb");
     if (!f) {
         hos_log("nfp: the NFC tag's application area could not be kept (%s)", path);
         return;
@@ -417,7 +418,7 @@ static void scan_run(void) {
 #else
     snprintf(path, sizeof path, "%s/%s.bin", hos_nfc_dir(), scan_name);
 #endif
-    FILE *f = open_utf8(path, "wb");
+    FILE *f = hos_fopen_write(path, "wb");
     if (!f || fwrite(read, 1, TAG_SIZE, f) != TAG_SIZE) {
         if (f) fclose(f);
         hos_log("nfp: the scanned tag could not be written to %s", path);

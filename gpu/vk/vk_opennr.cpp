@@ -12,6 +12,7 @@
 #define VK_ENABLE_BETA_EXTENSIONS   // (VK_NV_cuda_kernel_launch's feature struct is in vulkan_beta.h)
 
 #include "vk_opennr.h"
+#include "../../host/hos_fopen_write.h"
 
 #include <algorithm>
 #include <atomic>
@@ -160,7 +161,7 @@ std::string materialize_kernels(std::string* error) {
     std::filesystem::create_directories(dir / "ptx", ec);
     std::filesystem::create_directories(dir / "no-ptx", ec);   // (the GLSL routes' empty PTX folder, opennr_net.cpp)
     auto write = [&](const std::filesystem::path& p, const void* data, size_t n) {
-        FILE* f = fopen(p.string().c_str(), "wb");   // (narrow paths are UTF-8: nx2/win_manifest.py)
+        FILE* f = hos_fopen_write(p.string().c_str(), "wb");   // (narrow paths are UTF-8: nx2/win_manifest.py; not through a link)
         const bool ok = f && fwrite(data, 1, n, f) == n;
         if (f) fclose(f);
         if (!ok && error) *error = "cannot write " + p.string();

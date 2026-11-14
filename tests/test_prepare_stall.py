@@ -114,6 +114,10 @@ void prepare_left_workers_note() { left_noted = true; }
 void prepare_progress_log(const char*, size_t, size_t, std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point&) {}
 void ub_thread_off() {}
 void Sleep(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+// (host/hos_fopen_write.h's no-link write and hos_fopen_read.h's regular-file read: plain fopen here, as their windows.h would
+// clash with this Sleep)
+static FILE* hos_fopen_write(const char* path, const char* mode) { return fopen(path, mode); }
+static FILE* hos_fopen_read_binary(const char* path) { return fopen(path, "rb"); }
 std::vector<std::unique_ptr<PipeNote>> pipe_notes_read() {
     std::vector<std::unique_ptr<PipeNote>> v;
     v.push_back(std::make_unique<PipeNote>(PipeNote{1, 1, 0, 3, {}}));
@@ -222,6 +226,7 @@ int driver_faults() { return faults; }
 bool prepare_left_workers() { return left; }
 bool prepare_compiling() { return compiling; }
 std::string skipped_path() { return std::getenv("FIXTURE_SKIPPED"); }
+#include "HOS_FOPEN_WRITE_H"   // (the skipped marker: written by hos_fopen_write, as vk_main.cpp does)
 '''
 
 WATCH_MAIN = r'''
@@ -304,7 +309,7 @@ def compile_run(cxx, name, code, tmp):
 def check_predict(cxx, tmp):
     draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
     # (the unfinished-run marker is begun and ended through gpu/vk/crash_markers.h, as vk_draw.cpp includes it)
-    markers = '#include "%s"\n' % (ROOT / "gpu/vk/crash_markers.h").as_posix()
+    markers = '#define CRASH_MARKERS_OPEN_WRITE(path) std::fopen(path, "wb")\n#include "%s"\n' % (ROOT / "gpu/vk/crash_markers.h").as_posix()
     exe = compile_run(cxx, "predict", markers + PREDICT_HEAD + block(draw, "void predict_run(") + PREDICT_MAIN, tmp)
     env = dict(os.environ, RX_VK_PREDICT_STALL_S="1")
     for case, what in (("0", "every predicted pipeline built, the first alone"),
@@ -332,7 +337,8 @@ def check_watchdog(cxx, tmp):
     pieces = [block(main, "int64_t steady_ms() {"), "std::atomic<int64_t> last_log_ms{0};\n",
               internal[internal.index("enum LogLevel"):internal.index(";", internal.index("enum LogLevel")) + 1],
               block(main, "static void vlogf("), block(main, "void logf(const char* fmt, ...) {"), watch]
-    exe = compile_run(cxx, "watchdog", WATCH_HEAD + "\n".join(pieces) + WATCH_MAIN, tmp)
+    exe = compile_run(cxx, "watchdog", WATCH_HEAD.replace("HOS_FOPEN_WRITE_H", (ROOT / "host" / "hos_fopen_write.h").as_posix()) +
+                      "\n".join(pieces) + WATCH_MAIN, tmp)
     for case, code, need, never in (
             ("stuck", 4, ["waiting on the GPU driver or the disk", "the predicted pipelines (5 of 10)", "STOPPED"], ["faulted"]),
             ("fault", 4, ["faulted 1 time so far", "waiting on the GPU driver, which faulted (above)", "after it faulted (above)", "STOPPED"],

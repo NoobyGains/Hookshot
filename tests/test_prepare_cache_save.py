@@ -20,6 +20,9 @@ already_prepared=block((a.source/'gpu/vk/vk_draw.cpp').read_text(encoding='utf-8
                        'if (why == PrepareWhy::None && !env_on("RX_VK_PREPARE_AGAIN")) {')
 cpp=r"""
 #include "vk_progress.h"
+#include <cstdio>
+#include "HOS_FOPEN_WRITE_H"   // (the game's own writes: host/hos_fopen_write.h)
+#define CRASH_MARKERS_OPEN_WRITE(path) hos_fopen_write(path, "wb")   // (as vk_draw.cpp defines it)
 #include "crash_markers.h"   // (the stage libraries' marker, prepare_run's, as vk_draw.cpp includes it)
 using namespace mkwvk;
 #include <cstdio>
@@ -83,7 +86,7 @@ int main(int argc,char** argv){
 }
 """
 with tempfile.TemporaryDirectory(prefix='prepare-cache-') as tmp:
-    src=Path(tmp)/'fixture.cpp';exe=Path(tmp)/'fixture.exe';src.write_text(cpp)
+    src=Path(tmp)/'fixture.cpp';exe=Path(tmp)/'fixture.exe';src.write_text(cpp.replace("HOS_FOPEN_WRITE_H", (a.source / "host" / "hos_fopen_write.h").as_posix()))
     subprocess.run([a.cxx,'-std=c++20','-include',str(a.source/'gpu'/'vk'/'compat'/'hookshot_env.h'),'-I',str(a.source/'gpu'/'vk'),str(src),'-o',str(exe)],check=True)   # (env_on: the switches' rule, gpu/vk/compat/hookshot_env.h)
     env={k:v for k,v in os.environ.items() if k not in ('RX_VK_SEED_CHECK','RX_VK_PREPARE_AGAIN')}
     for mode, expected in [('fresh', ['0.714']), ('refresh', ['0.125','0.500','0.750']), ('empty', ['0.500'])]:

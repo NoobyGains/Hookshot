@@ -124,6 +124,41 @@ def say(*words):
     print("@@" + " ".join(str(w) for w in words), flush=True)
 
 
+# (hookshot) what this builder writes at the top of a game folder (and in its bin): a link at one of these names, which a folder
+# from elsewhere can hold (an update builds into the folder as it is), was written through, and the file or folder it named
+# rewritten. tests/test_game_folder_links.py checks the list against the names this file joins to the folder
+FOLDER_WRITES = ["bin", "image.bin", "hookshot_version.txt", "hookshot_options.ini", "language.txt", "hookshot.png", "hookshot_pipelines.bin",
+                 "hookshot_pipeline_states_shipped.bin", "hookshot_shaders.bin", "prompts", "ngx", "ffx", "romfs", ".game",
+                 ".hookshot_exefs", ".hookshot_romfs", ".hookshot_romfs_checked", ".hookshot_romfs_heads",
+                 ".hookshot_write_check", ".hookshot_builder_home"]
+# (of those, the folders the builder writes into: a link at one is refused as at a file, and the README's "Files at a link" names
+# them, since a player could otherwise link romfs to another drive and be stopped without knowing what to move)
+FOLDERS_WRITTEN = ["bin", "romfs", "prompts", "ngx", "ffx", ".game", ".hookshot_exefs"]
+
+
+def refuse_written_links(out, launcher_dir="bin"):
+    """No link at a name this builder writes in the game folder (FOLDER_WRITES, the game's files and their staged .new
+    copies), before anything is written there"""
+    staged = BESIDE + ["image.bin", "hookshot_pipeline_states_shipped.bin"]
+    names = [(out, n) for n in FOLDER_WRITES + BESIDE + [n + ".new" for n in staged]]
+    names += [(os.path.join(out, launcher_dir), n) for n in BESIDE + [n + ".new" for n in BESIDE]]
+    for folder, name in names:
+        path = os.path.join(folder, name)
+        at = long_path(path)   # (a path past 260 characters on Windows)
+        try:   # (WSL's links carry a tag of their own, which islink and isjunction do not see)
+            tag = getattr(os.lstat(at), "st_reparse_tag", 0)
+        except OSError:
+            tag = 0
+        if not (os.path.islink(at) or (hasattr(os.path, "isjunction") and os.path.isjunction(at)) or link_tag(tag)):
+            continue
+        if folder == out and name in FOLDERS_WRITTEN:
+            fail("%s is a link, which Hookshot Builder never makes there: it writes into the %s folder, and would write wherever "
+                 "the link points. To keep %s on another drive (an SD card), move the whole game folder there and build into it "
+                 "instead; or remove the link, or choose an empty folder to build into." % (path, name, name))
+        fail("%s is a link, which Hookshot Builder never makes there: remove it, or choose an empty folder to build into."
+             % path)
+
+
 def check_writable(out):
     """The game folder must take new files before anything is read into it. A folder under Program Files (or another protected
     place) only takes them with administrator rights, and the build used to stop minutes later inside nup.py with a bare
@@ -554,12 +589,25 @@ def stand_in_damaged_files(out, romfs):
             known = nup.read_heads_text(rest)
     except OSError:
         pass
-    if known is None:
+    damaged = None
+    if known is not None and os.path.normcase(os.path.abspath(romfs)) == os.path.normcase(os.path.abspath(
+            os.path.join(out, "romfs"))):
+        # (each a .zs file under the romfs, by the extraction's own path rule: no .., absolute path or link on the way, as
+        # a folder from elsewhere carries this list too. One that is not: every file is checked instead)
+        try:
+            if all(rel.endswith(".zs") for rel in known):
+                for rel in known:
+                    # (the check alone: it stops on a path that does not pass. OneDrive's own reparse points are files)
+                    nup.extraction_path(out, "romfs", rel, links_only=True)
+                damaged = [os.path.normpath(os.path.join(romfs, rel)) for rel in known]
+        except SystemExit:
+            damaged = None
+    if damaged is None:
         print("checking your game files for damaged textures (once after an unpack): every .zs file is opened, which can take "
               "minutes", flush=True)
         done = nup.stand_in_damaged(romfs, file_progress("checked"))
     else:   # (found while the .nup was extracted: no file opened again)
-        done = nup.stand_in_damaged(romfs, damaged=[os.path.normpath(os.path.join(romfs, rel)) for rel in known])
+        done = nup.stand_in_damaged(romfs, damaged=damaged)
     note = os.path.join(out, DAMAGED_NOTE)
     if not done:
         with contextlib.suppress(FileNotFoundError):   # (a whole dump unpacked over a damaged one)
@@ -1506,17 +1554,47 @@ def copy_writable(src, dst):
     shutil.copyfile(src, dst)
 
 
-def refuse_dump_links(folder):
-    """An extracted dump holds only files and folders: a link in it was followed, and hard-linked or copied the file it
-    names (anywhere on this PC) into the game folder. The folder itself may be one. (Walked as a long path: #1468)"""
+# (Windows) a reparse point that is a link: its tag is a name surrogate, the bit IsReparseTagNameSurrogate reads and the game
+# itself refuses (host/hos_fopen_write.h): a symbolic link, a junction (mount point), WSL's link, the container links
+# (WCI_LINK, GLOBAL_REPARSE) and any later one. OneDrive marks its files with others, and those are files. nx2/nup.py's
+# link_tag is the same
+NAME_SURROGATE = 0x20000000
+
+
+def link_tag(tag):
+    """Whether a reparse point's tag is a link's (a name surrogate)"""
+    return bool(tag & NAME_SURROGATE)
+
+
+def first_link(folder, any_reparse=True):
+    """The first link under folder (not folder itself), or None; any_reparse: any reparse point counts. (Walked as a long
+    path: #1468)"""
     for d, dirs, files in os.walk(long_path(folder)):
         for name in dirs + files:
             path = os.path.join(d, name)
             attrs = os.lstat(path)
-            if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & getattr(
-                    stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
-                fail("The game files at %s contain a link (%s): copy them without links and choose that folder."
-                     % (folder, path))
+            reparse = getattr(attrs, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            if stat.S_ISLNK(attrs.st_mode) or (reparse and (any_reparse or link_tag(getattr(attrs, "st_reparse_tag", 0)))):
+                return path
+    return None
+
+
+def refuse_dump_links(folder):
+    """An extracted dump holds only files and folders: a link in it was followed, and hard-linked or copied the file it
+    names (anywhere on this PC) into the game folder. The folder itself may be one"""
+    path = first_link(folder)
+    if path:
+        fail("The game files at %s contain a link (%s): copy them without links and choose that folder." % (folder, path))
+
+
+def refuse_folder_links(folder):
+    """(hookshot) What this builder made in a game folder (its romfs, the kept .hookshot_exefs) holds only files and
+    folders: a link in one, as a folder from elsewhere can carry, was followed by the copy and the hard links into it and
+    read or wrote files outside the game folder"""
+    path = first_link(folder, any_reparse=False) if os.path.isdir(folder) else None   # (a folder OneDrive keeps: as it is)
+    if path:
+        fail("The game folder's %s contains a link (%s), which this builder never makes: choose an empty folder to build "
+             "into." % (os.path.basename(folder), path))
 
 
 def long_path(p):
@@ -2214,6 +2292,7 @@ def main(a=None):
     work = os.path.abspath(a.work)
     a.language = build_language(a, out)   # (now: the folder's own language.txt is still the one the player left)
     warn_slow_disk(out, work)   # (a warning, not a stop: a hard drive still builds, only much slower)
+    refuse_written_links(out)
     check_writable(out)
     check_cpu()   # (no game read yet: the AppImage on a CPU without AVX2 stops here)
     if getattr(a, "fetch_ngx_sdk", False):
@@ -2253,6 +2332,7 @@ def main(a=None):
             fail("This game folder has no copy of the game files to update from: it was built before updates came in. Choose your game files "
                  "in Hookshot Builder and build into the same folder once; updates after that work by themselves.")
         check_cache_paths(out, (kept, romfs))
+        refuse_folder_links(kept)
         shutil.copytree(kept, exefs)
         check_modules(exefs)
         stand_in_damaged_files(out, romfs)   # (a folder unpacked by an earlier builder from a 23.3 GB dump)
@@ -2274,6 +2354,7 @@ def main(a=None):
             same = read_stamp(good).strip() == stamp
         if same:
             print("the game was read from this .nup before: reading it again is skipped", flush=True)
+            refuse_folder_links(kept)
             shutil.copytree(kept, exefs)
         else:
             shutil.rmtree(game, ignore_errors=True)
@@ -2313,6 +2394,7 @@ def main(a=None):
         refuse_dump_links(a.romfs)
         shutil.copytree(a.exefs, exefs)   # (unpacked in place: the user's copy stays as it is)
         run(PY + ["nx2/unpack.py", exefs])
+        refuse_folder_links(romfs)   # (the earlier build's romfs the links go into)
         # (before the folder's copies are touched: a dump of another version, refused, used to replace .hookshot_exefs first, and
         # the next build from the .nup those were read from took them as its own and was refused too)
         check_supported_build(exefs)
@@ -2511,7 +2593,7 @@ def main(a=None):
         staged.append((launcher, os.path.join(out, BESIDE[0])))
     for src, dst in staged:
         try:
-            if os.path.exists(dst + ".new"):
+            if os.path.lexists(dst + ".new"):   # (hookshot: a dangling link too, which copy2 wrote through)
                 os.remove(dst + ".new")
             shutil.copy2(src, dst + ".new")
         except PermissionError:

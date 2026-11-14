@@ -57,6 +57,7 @@ PRELUDE = r"""
 #include <stdint.h>
 #include "vk_api.h"
 #include "../../host/hold_toggle.h"
+#include "HOS_FOPEN_HEADER"   // (the game's start-up reads: host/hos_fopen_read.h)
 _Static_assert(HOS_OPT_WALK_MODE == 85, "Walk mode option ID");
 _Static_assert(HOS_OPT_WALK_SPEED == 86, "Walk speed option ID");
 typedef long LONG;
@@ -326,7 +327,7 @@ class WalkKeyTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HOS_INPUT_", "HOS_MOUSE_"))}
         with tempfile.TemporaryDirectory(prefix="hookshot-walk-key-") as tmp:
             tmp = Path(tmp)
-            (tmp / "t.c").write_text(source, encoding="utf-8")
+            (tmp / "t.c").write_text(source.replace("HOS_FOPEN_HEADER", (ROOT / "host" / "hos_fopen_read.h").as_posix()), encoding="utf-8")
             binary = tmp / ("t.exe" if sys.platform == "win32" else "t")
             build = subprocess.run([compiler, "-std=gnu11", "-D_CRT_SECURE_NO_WARNINGS", "-include", ENV_ON_H, "-Wall", "-Wextra", "-Werror",
                                     "-Wno-unused-function", "-I", str(ROOT / "gpu" / "vk"), str(tmp / "t.c"), "-o", str(binary)],

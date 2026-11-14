@@ -293,6 +293,7 @@ def check_source(draw):
 
 FIXTURE_HEAD = r'''
 #define _CRT_SECURE_NO_WARNINGS 1
+#include "HOS_FOPEN_WRITE_H"   // (host/hos_fopen_write.h: the compute records are written without following a link)
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -312,7 +313,7 @@ enum VkFormat : uint32_t { VK_FORMAT_UNDEFINED = 0 };
 typedef uint32_t VkFormatFeatureFlags;
 constexpr uint32_t VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT = 0x80, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x200;
 struct VkFormatProperties { uint32_t linearTilingFeatures, optimalTilingFeatures, bufferFeatures; };
-struct { void* physical = (void*)1; } dev;
+struct { void* physical = (void*)1; struct { struct { uint32_t framebufferColorSampleCounts = 0xF, framebufferDepthSampleCounts = 0xF; } limits; } props; } dev;
 // (a device that draws to every format: these records are not about formats)
 static void vkGetPhysicalDeviceFormatProperties(void*, VkFormat, VkFormatProperties* p) {
     p->optimalTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -529,7 +530,7 @@ int main(int argc, char** argv) {
 
 def check_game(tool, draw, cxx):
     readers = "\n".join((
-        block(draw, "bool targets_ok("), block(draw, "bool formats_ok("),
+        block(draw, "bool targets_ok("), block(draw, "bool formats_ok("), block(draw, "bool streams_ok("),
         block(draw, "constexpr char kComputesMagic[8]", True), block(draw, "std::unordered_set<uint64_t> computes_read()"),
         block(draw, "constexpr char kStateMagic[8]", True), block(draw, "constexpr char kStateMagic2[8]", True),
         block(draw, "struct StateRec {", True), block(draw, "struct StateRec2 {", True),
@@ -541,7 +542,7 @@ def check_game(tool, draw, cxx):
         block(draw, "static void cut_part_record(") if "static void cut_part_record(" in draw else "",
         block(draw, "void state_open_locked()"), block(draw, "void state_record_compute(uint64_t key)")))
     head, _, tail = FIXTURE_MAIN.partition("@READERS@")
-    fixture = FIXTURE_HEAD + readers.replace("@STUBS@", head) + tail
+    fixture = FIXTURE_HEAD.replace("HOS_FOPEN_WRITE_H", (ROOT / "host" / "hos_fopen_write.h").as_posix()) + readers.replace("@STUBS@", head) + tail
     g = graphics(tool, 5, 6)
     with tempfile.TemporaryDirectory(prefix="state-computes-") as tmp:
         folder = Path(tmp)

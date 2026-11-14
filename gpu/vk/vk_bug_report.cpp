@@ -1,6 +1,7 @@
 // The Insert menu's Bug report: what is read and how it is written (vk_bug_report.h). No Vulkan and no menu here:
 // tests/test_bug_report.py compiles this file alone.
 #include "vk_bug_report.h"
+#include "../../host/hos_fopen_write.h"   // (the report's files: not through a link)
 
 #include <algorithm>
 #include <atomic>
@@ -184,14 +185,17 @@ void take_facts(const std::string& line, LogFacts& f) {
         f.trouble = trimmed(line).substr(0, 300);
 }
 /// Copies a log, its paths redacted, as much of it as there was when the copy began (the game goes on writing this run's).
-/// Read by length, not as C strings: a log a power cut or a kill ended can hold NUL bytes, and they are copied as they are
+/// Read by length, not as C strings: a log a power cut or a kill ended can hold NUL bytes, and they are copied as they are.
+/// (hookshot) Read as hos_fopen_write writes, as the copy leaves the PC with the report: not through a link at the log's
+/// name, which a game folder from elsewhere can hold and which would put another file in the report, and a regular file
+/// only, so a FIFO there does not hold the menu up
 LogFacts copy_log(const std::string& from, const std::string& to, const Inputs& in) {
     LogFacts f;
-    FILE* src = fopen(from.c_str(), "rb");
+    FILE* src = hos_fopen_read_nofollow(from.c_str());
     if (!src) return f;
     exists(from, &f.written);
     f.size = file_size(src);
-    FILE* dst = fopen(to.c_str(), "wb");
+    FILE* dst = hos_fopen_write(to.c_str(), "wb");
     if (!dst) {
         fclose(src);
         return f;
@@ -564,7 +568,7 @@ std::string write(const Inputs& in) {
             (link_short ? std::string(in.pc_options.empty() ? " (the changes from the defaults in short: the switches' names did not fit in a link)"
                                                               : " (the changes from the defaults in short: not all of them fit in a link)") : "") +
             ":\n" + link + "\n";
-    FILE* f = fopen((dir + "report.txt").c_str(), "wb");
+    FILE* f = hos_fopen_write((dir + "report.txt").c_str(), "wb");
     bool written = f && fwrite(text.data(), 1, text.size(), f) == text.size();
     if (f && fclose(f) != 0) written = false;   // (on a full disk the write only filled the stream's buffer: the close fails)
     if (!written) {

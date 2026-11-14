@@ -272,6 +272,15 @@ Mods that swap in Nintendo's own models, textures, music or voices are for playe
 (Hookshot loads them from the `mods` folder, see [Mods](#mods)); the project ships none of them.
 
 </details>
+- **Files at a link:** the game does not write through a symbolic link (or, on Windows, a junction) at the name of a
+  file it writes itself, such as `hookshot_options.ini`, `mouse_sens.txt`, `hookshot_log.txt` or a pipeline cache: it
+  leaves the file as it is and says so once in the log. Hookshot Builder stops when a name it writes in the game folder
+  is a link, the folders `bin`, `romfs`, `prompts`, `ngx`, `ffx`, `.game` and `.hookshot_exefs` included. To keep the
+  game, or its `romfs`, on another drive (an SD card), move the whole game folder there and build into it, or link the
+  game folder itself; a link to the `user` folder (the saves) is fine. The Insert menu's bug report copies
+  `hookshot_log.txt` and `hookshot_log.1.txt` only when they are plain files, not links. Only the file's own name is
+  checked: a link at a folder on the way to it (the game folder, `user`, `bug-reports`, `prompts`) is followed, so a
+  linked game or `user` folder and OneDrive keep working, and a hard link is taken as the file it is.
 
 ## Quick start
 
@@ -1448,8 +1457,8 @@ license. Never share a game folder built with them, and do not post builds made 
   NVIDIA's license (or pass `--accept-nvidia-license`) and fetches the headers, `nvsdk_ngx_s.lib`, `nvngx_dlss.dll` and
   `nvngx_dlssg.dll`, each checked against its SHA-256. Then build with `HOOKSHOT_NGX_SDK=<sdk folder>`: `make_game.py`
   copies both runtimes into `<game folder>\ngx`. NGX is also pointed at `%LOCALAPPDATA%\Hookshot\ngx`, and at
-  `RX_VK_DLSS_DIR` when it is set, and uses the newest of each it finds across them (to try a given one, make sure no
-  other folder has a newer one). Without `nvngx_dlssg.dll` there, frame generation takes the driver's own copy, which
+  `RX_VK_DLSS_DIR` when it is set (in the environment or a file `HOS_ENV_FILE` names, not `hookshot_env.txt`), and uses
+  the newest of each it finds across them (to try a given one, make sure no other folder has a newer one). Without `nvngx_dlssg.dll` there, frame generation takes the driver's own copy, which
   may be older: one that makes 1 frame at most, or refuses every set. Never copy NGX's core, `_nvngx.dll`, beside
   the game: it comes with NVIDIA's driver.
 - **Linux, the Hookshot Builder (the AppImage):** the same tick as on Windows, and nothing else to do: no variable is
@@ -1470,7 +1479,7 @@ license. Never share a game folder built with them, and do not post builds made 
   log and the Insert menu say so: copy `libnvidia-ngx-dlss.so.*` and `libnvidia-ngx-dlssg.so.*` from there into
   `$XDG_DATA_HOME/hookshot/ngx`
   (`~/.local/share/hookshot/ngx`), which the game also looks in, or into any other folder with an ASCII path and name
-  that folder in `RX_VK_DLSS_DIR`.
+  that folder in `RX_VK_DLSS_DIR` (set in the environment, such as Steam's launch options, not in `hookshot_env.txt`).
 
 The **DLSS model** row chooses DLSS's network, by NVIDIA's preset letter, for every mode: **Transformer (K)**, the
 transformer model and the one tested most here (the default); **Transformer 2 (M)**, NVIDIA's second-generation
@@ -1541,12 +1550,15 @@ never an older FSR in its place), and why not when it did not start. Tested on a
 Switches to test (`RX_VK_NOOPT=1` and the others) go in `hookshot_env.txt` in the game folder, one `NAME=VALUE` a
 line, on Windows and Linux. The running game reads it, not the builder. A test run can name another file with
 `HOS_ENV_FILE=<path>`; the game then reads that one instead and leaves `hookshot_env.txt` alone.
-`hookshot_env.txt` sets only the game's own switches (names that start with `RX_`, `HOS_`, `HOOKSHOT_`, `EDEN_`,
-`NVN_` or `SDL_`, but not SDL's library names such as `SDL_VULKAN_LIBRARY`), and no value that is a path except
-`RX_VK_DLSS_DIR`'s (a folder on this PC, not a network share), and no value at all for the switches that name a file
-or folder (`HOS_AUDIO_DUMP`, `RX_VK_SHOTS` and the like) or press buttons on a timer (`HOS_INPUT_SCRIPT`,
-`RX_VK_MENU_SCRIPT`); other lines are left out, and the log says so. Switches that need a path, or other variables, go
-in a file named by `HOS_ENV_FILE`.
+`hookshot_env.txt` sets only the game's own switches: names that start with `RX_`, `HOS_`, `EDEN_`, `NVN_`
+or `SDL_`, and of the `HOOKSHOT_` names only the game's (`HOOKSHOT_NO_AV1_NOTICE`,
+`HOOKSHOT_OCCLUSION_OFF`), not the builder's. It does not set SDL's library names such as `SDL_VULKAN_LIBRARY`, nor SDL's
+switches that write files (`*_SAVE_FRAMES` and the `disk` audio driver). It takes no value that is a path, not even
+`RX_VK_DLSS_DIR`'s (it picks where DLSS's runtime is loaded from; the game's `ngx` folder and
+`%LOCALAPPDATA%\Hookshot\ngx` or `$XDG_DATA_HOME/hookshot/ngx` need no switch), and no value at all for the switches that name a file or folder (`HOS_AUDIO_DUMP`, `RX_VK_SHOTS` and the like, and every
+dump switch: any name with `_DUMP` in it) or press buttons on a timer (`HOS_INPUT_SCRIPT`, `RX_VK_MENU_SCRIPT`). Other
+lines are left out, and the log says so. Switches that need a path, or other variables, go in a file named by
+`HOS_ENV_FILE`.
 A switch set in the environment the game is started with (a shell's `HOS_FULLSCREEN=0 ./hookshot`, a launcher's own)
 goes over the same name in the file, and the log says so; within the file, a later line replaces an earlier one. A
 switch that stands in for a menu row (`RX_VK_PACE`, `RX_VK_UPSCALE`, `RX_VK_FRAMEGEN_MULT`, `HOS_REALTIME_STEP`,
